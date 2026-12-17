@@ -74,52 +74,80 @@ class Phase0DiT(nn.Module):
 def export_phase0a(out_dir):
     torch.manual_seed(42)
     model = Phase0DiT().eval()
-    tx = torch.randn(1, C, 1, S)
     ang = torch.linspace(0.0, 6.28, S).view(1, 1, 1, S).expand(1, 1, 64, S)
     tcos, tsin = torch.cos(ang), torch.sin(ang)
+    order, stats = [], {}
+
+    def make_hook(m):
+        def fn(_m, inp, out):
+            im = float(inp[0].abs().max().item())
+            om = float(out.abs().max().item())
+            if m not in stats:
+                order.append(m)
+                stats[m] = [im, om]
+            else:
+                stats[m][0] = max(stats[m][0], im)
+                stats[m][1] = max(stats[m][1], om)
+        return fn
+
+    hooks = [m.register_forward_hook(make_hook(m)) for m in model.modules() if isinstance(m, nn.Conv2d)]
+    with torch.no_grad():
+        for seed in range(2):
+            torch.manual_seed(seed)
+            model(torch.randn(1, C, 1, S), tcos, tsin)
+    for h in hooks:
+        h.remove()
+    conv_scales = [(stats[m][0], stats[m][1]) for m in order]
+    tx = torch.randn(1, C, 1, S)
     with torch.no_grad():
         traced = torch.jit.trace(model, (tx, tcos, tsin))
+    in_spec = [
+        ct.TensorType(name="x", shape=(1, C, 1, S), dtype=np.float16),
+        ct.TensorType(name="cos", shape=(1, 1, 64, S), dtype=np.float16),
+        ct.TensorType(name="sin", shape=(1, 1, 64, S), dtype=np.float16),
+    ]
+    out_spec = [ct.TensorType(name="y", dtype=np.float16)]
     fp16_model = ct.convert(
-        traced,
-        inputs=[
-            ct.TensorType(name="x", shape=(1, C, 1, S), dtype=np.float16),
-            ct.TensorType(name="cos", shape=(1, 1, 64, S), dtype=np.float16),
-            ct.TensorType(name="sin", shape=(1, 1, 64, S), dtype=np.float16),
-        ],
-        outputs=[ct.TensorType(name="y", dtype=np.float16)],
-        convert_to="mlprogram",
-        minimum_deployment_target=ct.target.iOS18,
-        compute_precision=ct.precision.FLOAT16,
+        traced, inputs=in_spec, outputs=out_spec, convert_to="mlprogram",
+        minimum_deployment_target=ct.target.iOS18, compute_precision=ct.precision.FLOAT16, skip_model_load=True,
     )
     fp16_model.save(os.path.join(out_dir, "dit_fp16.mlpackage"))
-    del model, traced, tx, ang
+    del fp16_model
     gc.collect()
-    rng = np.random.default_rng(0)
-    cos_np = tcos.numpy().astype(np.float16)
-    sin_np = tsin.numpy().astype(np.float16)
-    samples = [
-        {"x": rng.normal(0, 1.0, (1, C, 1, S)).astype(np.float16), "cos": cos_np, "sin": sin_np}
-        for _ in range(2)
-    ]
-    act_cfg = cto.coreml.OptimizationConfig(
-        global_config=None,
-        op_type_configs={"conv": cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric")},
+    prog = ct.convert(
+        traced, inputs=in_spec, outputs=out_spec, convert_to="milinternal",
+        minimum_deployment_target=ct.target.iOS18, compute_precision=ct.precision.FLOAT16,
+    )
+    from coremltools.converters.mil import Builder as mb
+    blk = prog.functions["main"]
+    conv_ops = [op for op in blk.operations if op.op_type == "conv"]
+    assert len(conv_ops) == len(conv_scales)
+    with blk:
+        zp = mb.const(val=np.int8(0), before_op=conv_ops[0])
+        for op, (im, om) in zip(conv_ops, conv_scales):
+            si = mb.const(val=np.float16(max(im / 127.0, 1e-4)), before_op=op)
+            so = mb.const(val=np.float16(max(om / 127.0, 1e-4)), before_op=op)
+            qx = mb.quantize(input=op.x, scale=si, zero_point=zp, output_dtype="int8", before_op=op)
+            dqx = mb.dequantize(input=qx, scale=si, zero_point=zp, before_op=op)
+            kw = {k: v for k, v in op.inputs.items() if v is not None}
+            kw["x"] = dqx
+            nc = mb.conv(**kw, before_op=op)
+            qy = mb.quantize(input=nc, scale=so, zero_point=zp, output_dtype="int8", before_op=op)
+            dqy = mb.dequantize(input=qy, scale=so, zero_point=zp, before_op=op)
+            blk.replace_uses_of_var_after_op(anchor_op=op, old_var=op.outputs[0], new_var=dqy, force_replace=True)
+            blk.remove_ops([op])
+    qact_model = ct.convert(
+        prog, source="milinternal", convert_to="mlprogram",
+        minimum_deployment_target=ct.target.iOS18, compute_precision=ct.precision.FLOAT16, skip_model_load=True,
     )
     w_cfg = cto.coreml.OptimizationConfig(
         global_config=None,
         op_type_configs={"conv": cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric")},
     )
-    act_model = cto.coreml.linear_quantize_activations(
-        fp16_model, config=act_cfg, sample_data=samples, calibration_op_group_size=2
-    )
-    del fp16_model, samples
-    gc.collect()
-    w8a8_model = cto.coreml.linear_quantize_weights(act_model, config=w_cfg)
+    w8a8_model = cto.coreml.linear_quantize_weights(qact_model, config=w_cfg)
     w8a8_model.save(os.path.join(out_dir, "dit_w8a8.mlpackage"))
-    del act_model, w8a8_model
+    del model, traced, prog, qact_model, w8a8_model
     gc.collect()
-
-
 def export_phase0b(out_dir):
     from coremltools.converters.mil import Builder as mb
     from coremltools.converters.mil.mil import types
