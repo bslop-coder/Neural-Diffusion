@@ -119,21 +119,26 @@ def export_phase0a(out_dir):
         minimum_deployment_target=ct.target.iOS18, compute_precision=ct.precision.FLOAT16,
     )
     from coremltools.converters.mil import Builder as mb
+    from coremltools.converters.mil.mil.scope import ScopeInfo, ScopeSource
     blk = prog.functions["main"]
     conv_ops = [op for op in blk.operations if op.op_type == "conv"]
     assert len(conv_ops) == len(conv_scales)
     with blk:
-        zp = mb.const(val=np.int8(0), before_op=conv_ops[0])
         for op, (im, om) in zip(conv_ops, conv_scales):
-            si = mb.const(val=np.float16(max(im / 127.0, 1e-4)), before_op=op)
-            so = mb.const(val=np.float16(max(om / 127.0, 1e-4)), before_op=op)
-            qx = mb.quantize(input=op.x, scale=si, zero_point=zp, output_dtype="int8", before_op=op)
-            dqx = mb.dequantize(input=qx, scale=si, zero_point=zp, before_op=op)
-            kw = {k: v for k, v in op.inputs.items() if v is not None}
-            kw["x"] = dqx
-            nc = mb.conv(**kw, before_op=op)
-            qy = mb.quantize(input=nc, scale=so, zero_point=zp, output_dtype="int8", before_op=op)
-            dqy = mb.dequantize(input=qy, scale=so, zero_point=zp, before_op=op)
+            sc = [ScopeInfo(source=k, data=v) for k, v in op.scopes.items() if k != ScopeSource.COREMLTOOLS_GRAPH_PASS]
+            if ScopeSource.TORCHSCRIPT_MODULE_NAME not in op.scopes:
+                sc.append(ScopeInfo(source=ScopeSource.TORCHSCRIPT_MODULE_NAME, data=["dit"]))
+            with mb.scope(*sc):
+                zp = mb.const(val=np.int8(0), before_op=op)
+                si = mb.const(val=np.float16(max(im / 127.0, 1e-4)), before_op=op)
+                so = mb.const(val=np.float16(max(om / 127.0, 1e-4)), before_op=op)
+                qx = mb.quantize(input=op.x, scale=si, zero_point=zp, output_dtype="int8", before_op=op)
+                dqx = mb.dequantize(input=qx, scale=si, zero_point=zp, before_op=op)
+                kw = {k: v for k, v in op.inputs.items() if v is not None}
+                kw["x"] = dqx
+                nc = mb.conv(**kw, before_op=op)
+                qy = mb.quantize(input=nc, scale=so, zero_point=zp, output_dtype="int8", before_op=op)
+                dqy = mb.dequantize(input=qy, scale=so, zero_point=zp, before_op=op)
             blk.replace_uses_of_var_after_op(anchor_op=op, old_var=op.outputs[0], new_var=dqy, force_replace=True)
             blk.remove_ops([op])
     qact_model = ct.convert(
