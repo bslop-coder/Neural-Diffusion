@@ -1,0 +1,17 @@
+name: Phase 1 Anima Audit
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          df -h
+          pip install --no-cache-dir torch safetensors huggingface_hub
+          python3 Scripts/audit_anima.py
