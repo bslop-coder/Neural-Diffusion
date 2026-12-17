@@ -1,0 +1,8 @@
+.DS_Store
+*.xcodeproj
+build/
+DerivedData/
+*.ipa
+*.mlpackage
+Models/*.mlmodelc
+__pycache__/

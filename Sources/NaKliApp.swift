@@ -1,0 +1,88 @@
+import CoreML
+import SwiftUI
+import UIKit
+
+@MainActor
+final class BenchVM: ObservableObject {
+    @Published var log = ""
+    @Published var running = false
+    @Published var memMB = availMB()
+
+    func add(_ s: String) {
+        log += (log.isEmpty ? "" : "\n") + s
+        memMB = availMB()
+    }
+
+    func start() {
+        guard !running else { return }
+        running = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        log = ""
+        let physGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0
+        add(String(format: "iOS %@ | RAM %.2f GB | Avail %.0f MB", ProcessInfo.processInfo.operatingSystemVersionString, physGB, availMB()))
+        Task.detached(priority: .userInitiated) { await self.runBench() }
+    }
+
+    nonisolated private func runBench() async {
+        defer {
+            Task { @MainActor in
+                self.running = false
+                UIApplication.shared.isIdleTimerDisabled = false
+            }
+        }
+        let specs: [(String, Bool, Bool)] = [
+            ("dit_fp16", true, false), ("dit_w8a8", true, false),
+            ("stream_2in_qdq", false, true), ("stream_inmil_qdq", false, false), ("stream_dyn_qdq", false, false)
+        ]
+        for (name, isDiT, i8In) in specs {
+            await MainActor.run { self.add("\n[\(name)]") }
+            guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc", subdirectory: "Models") else {
+                await MainActor.run { self.add("ERR: missing \(name).mlmodelc") }
+                continue
+            }
+            do {
+                let planStr = try await auditComputePlan(url: url, computeUnits: .all)
+                await MainActor.run { self.add(planStr) }
+                let res = try autoreleasepool { isDiT ? try runSyncDiT(url: url) : try runSyncStream(url: url, int8Input: i8In) }
+                let postMB = availMB()
+                await MainActor.run { self.add("\(res) | postUnload=\(Int(postMB))MB") }
+            } catch {
+                await MainActor.run { self.add("ERR: \(error.localizedDescription)") }
+            }
+        }
+        await MainActor.run { self.add("\nDONE") }
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var vm = BenchVM()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("NaKli Phase 0").font(.headline)
+                Spacer()
+                Text(String(format: "Avail %.0f MB", vm.memMB)).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                Button(vm.running ? "Running..." : "Run Phase 0") { vm.start() }.buttonStyle(.borderedProminent).disabled(vm.running)
+                Button("Copy Log") { UIPasteboard.general.string = vm.log }.buttonStyle(.bordered).disabled(vm.log.isEmpty)
+                Button("Clear") { vm.log = "" }.buttonStyle(.bordered).disabled(vm.running || vm.log.isEmpty)
+            }
+            ScrollView {
+                Text(vm.log.isEmpty ? "Tap Run Phase 0 to benchmark ANE FP16, W8A8 & QDQ streaming." : vm.log)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(10)
+            }
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }.padding()
+    }
+}
+
+@main
+struct NaKliApp: App {
+    var body: some Scene { WindowGroup { ContentView() } }
+}

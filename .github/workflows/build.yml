@@ -1,0 +1,79 @@
+name: Build NaKli IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: Scripts/requirements.txt
+
+      - name: Install Python dependencies
+        run: python3 -m pip install --upgrade pip && pip install -r Scripts/requirements.txt
+
+      - name: Export and compile Phase 0 models
+        run: |
+          mkdir -p build/mlpackages Models
+          python3 Scripts/export_phase0.py --out-dir build/mlpackages
+          for pkg in build/mlpackages/*.mlpackage; do
+            [ -d "$pkg" ] && xcrun coremlcompiler compile "$pkg" Models/
+          done
+          rm -f Models/.gitkeep
+          ls -lh Models/
+
+      - name: Install XcodeGen
+        run: xcodebuild -version && brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild \
+            -project NaKli.xcodeproj \
+            -scheme NaKli \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Embed extended-memory entitlement and package IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/NaKli.app"
+          codesign --force --sign - \
+            --entitlements Entitlements.plist \
+            --preserve-metadata=identifier \
+            "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH"
+          rm -rf Payload NaKli-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry NaKli-unsigned.ipa Payload
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: "NaKli Build v0.1.${{ github.run_number }}"
+          files: NaKli-unsigned.ipa
+          body: |
+            Unsigned iOS IPA with com.apple.developer.kernel.increased-memory-limit.

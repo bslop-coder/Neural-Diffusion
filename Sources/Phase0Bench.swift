@@ -1,0 +1,181 @@
+import CoreML
+import CoreVideo
+import Foundation
+import os
+
+struct BenchConfig {
+    static let c = 2048
+    static let s = 4096
+    static let mlp = 5120
+    static let ditFlops = 1_065_151_889_408.0
+    static let streamFlops = 85_899_345_920.0
+}
+
+func availMB() -> Double {
+    Double(os_proc_available_memory()) / 1_048_576.0
+}
+
+func makePixelBuffer(width: Int, height: Int, format: OSType) throws -> CVPixelBuffer {
+    let attrs: [CFString: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        kCVPixelBufferMetalCompatibilityKey: true
+    ]
+    var pb: CVPixelBuffer?
+    let rc = CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, attrs as CFDictionary, &pb)
+    guard rc == kCVReturnSuccess, let out = pb else {
+        throw NSError(domain: "NaKli", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: "CVPixelBufferCreate failed \(rc)"])
+    }
+    let elemBytes = (format == kCVPixelFormatType_OneComponent8) ? 1 : 2
+    let bpr = CVPixelBufferGetBytesPerRow(out)
+    if bpr != width * elemBytes {
+        throw NSError(domain: "NaKli", code: -2, userInfo: [NSLocalizedDescriptionKey: "Unpacked row \(bpr) != \(width * elemBytes)"])
+    }
+    return out
+}
+
+func fillHalf(_ pb: CVPixelBuffer, _ fn: (Int) -> Float16) {
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    let n = CVPixelBufferGetWidth(pb) * CVPixelBufferGetHeight(pb)
+    let ptr = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: Float16.self)
+    for i in 0..<n { ptr[i] = fn(i) }
+}
+
+func fillInt8(_ pb: CVPixelBuffer, _ fn: (Int) -> Int8) {
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    let n = CVPixelBufferGetWidth(pb) * CVPixelBufferGetHeight(pb)
+    let ptr = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: Int8.self)
+    for i in 0..<n { ptr[i] = fn(i) }
+}
+
+func inspectHalf(_ pb: CVPixelBuffer) -> (nan: Int, inf: Int, meanAbs: Double, maxAbs: Double) {
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    let n = CVPixelBufferGetWidth(pb) * CVPixelBufferGetHeight(pb)
+    let ptr = CVPixelBufferGetBaseAddress(pb)!.assumingMemoryBound(to: Float16.self)
+    var nan = 0, inf = 0
+    var sum = 0.0, mx = 0.0
+    for i in 0..<n {
+        let v = Double(ptr[i])
+        if v.isNaN { nan += 1 }
+        else if v.isInfinite { inf += 1 }
+        else {
+            let a = abs(v)
+            sum += a
+            if a > mx { mx = a }
+        }
+    }
+    return (nan, inf, sum / Double(max(1, n - nan - inf)), mx)
+}
+
+func auditComputePlan(url: URL, computeUnits: MLComputeUnits) async throws -> String {
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = computeUnits
+    let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)
+    guard case let .program(prog) = plan.modelStructure, let mainFn = prog.functions["main"] else {
+        return "Plan: non-MLProgram"
+    }
+    var ane = 0, gpu = 0, cpu = 0
+    var fallbacks: [String] = []
+    for op in mainFn.block.operations {
+        guard let usage = plan.deviceUsage(for: op) else { continue }
+        switch usage.preferred {
+        case .neuralEngine: ane += 1
+        case .gpu: gpu += 1; if fallbacks.count < 6 { fallbacks.append("GPU:\(op.operatorName)") }
+        case .cpu: cpu += 1; if fallbacks.count < 6 { fallbacks.append("CPU:\(op.operatorName)") }
+        @unknown default: break
+        }
+    }
+    let tot = ane + gpu + cpu
+    let fb = fallbacks.isEmpty ? "100% ANE" : fallbacks.joined(separator: ",")
+    return "Plan \(ane)/\(tot) ANE (gpu=\(gpu) cpu=\(cpu)) [\(fb)]"
+}
+
+func shapeNS(_ dims: [Int]) -> [NSNumber] { dims.map { NSNumber(value: $0) } }
+
+func runSyncDiT(url: URL) throws -> String {
+    let m0 = availMB()
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .all
+    let tLoad = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
+    let m1 = availMB()
+    let xPB = try makePixelBuffer(width: BenchConfig.s, height: BenchConfig.c, format: kCVPixelFormatType_OneComponent16Half)
+    let cosPB = try makePixelBuffer(width: BenchConfig.s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let sinPB = try makePixelBuffer(width: BenchConfig.s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let yPB = try makePixelBuffer(width: BenchConfig.s, height: BenchConfig.c, format: kCVPixelFormatType_OneComponent16Half)
+    fillHalf(xPB) { Float16(Float(($0 & 1023) - 512) * 0.002) }
+    fillHalf(cosPB) { Float16(cos(Float($0 % BenchConfig.s) * 0.0015)) }
+    fillHalf(sinPB) { Float16(sin(Float($0 % BenchConfig.s) * 0.0015)) }
+    let s4 = shapeNS([1, BenchConfig.c, 1, BenchConfig.s])
+    let sr = shapeNS([1, 1, 64, BenchConfig.s])
+    let inp = try MLDictionaryFeatureProvider(dictionary: [
+        "x": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: s4)),
+        "cos": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: cosPB, shape: sr)),
+        "sin": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: sinPB, shape: sr))
+    ])
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["y": MLMultiArray(pixelBuffer: yPB, shape: s4)]
+    let tw = CFAbsoluteTimeGetCurrent()
+    _ = try model.prediction(from: inp, options: opts)
+    let warmMs = (CFAbsoluteTimeGetCurrent() - tw) * 1000.0
+    var times: [Double] = []
+    for _ in 0..<5 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: inp, options: opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let m2 = availMB()
+    let avgS = times.reduce(0, +) / Double(times.count)
+    let minS = times.min() ?? avgS
+    let st = inspectHalf(yPB)
+    return String(format: "load=%.1fms mem=%.0f->%.0f->%.0fMB warm=%.1fms avg=%.1fms min=%.1fms avg=%.2fT peak=%.2fT nan=%d inf=%d mean=%.4f max=%.3f",
+                  loadMs, m0, m1, m2, warmMs, avgS * 1000.0, minS * 1000.0,
+                  BenchConfig.ditFlops / (avgS * 1e12), BenchConfig.ditFlops / (minS * 1e12),
+                  st.nan, st.inf, st.meanAbs, st.maxAbs)
+}
+
+func runSyncStream(url: URL, int8Input: Bool) throws -> String {
+    let m0 = availMB()
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .all
+    let tLoad = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
+    let m1 = availMB()
+    let wPB0 = try makePixelBuffer(width: BenchConfig.c, height: BenchConfig.mlp, format: kCVPixelFormatType_OneComponent8)
+    let wPB1 = try makePixelBuffer(width: BenchConfig.c, height: BenchConfig.mlp, format: kCVPixelFormatType_OneComponent8)
+    fillInt8(wPB0) { Int8(($0 & 63) - 32) }
+    fillInt8(wPB1) { Int8((($0 + 17) & 63) - 32) }
+    let xFmt = int8Input ? kCVPixelFormatType_OneComponent8 : kCVPixelFormatType_OneComponent16Half
+    let xPB = try makePixelBuffer(width: BenchConfig.s, height: BenchConfig.c, format: xFmt)
+    if int8Input { fillInt8(xPB) { Int8(($0 & 63) - 32) } }
+    else { fillHalf(xPB) { Float16(Float(($0 & 63) - 32) * 0.02) } }
+    let mmPB = try makePixelBuffer(width: BenchConfig.s, height: BenchConfig.mlp, format: kCVPixelFormatType_OneComponent16Half)
+    let sw = shapeNS([1, 1, BenchConfig.mlp, BenchConfig.c])
+    let sx = shapeNS([1, 1, BenchConfig.c, BenchConfig.s])
+    let sm = shapeNS([1, 1, BenchConfig.mlp, BenchConfig.s])
+    let xVal = MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: sx))
+    let inps = try [wPB0, wPB1].map {
+        try MLDictionaryFeatureProvider(dictionary: ["w": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: $0, shape: sw)), "x": xVal])
+    }
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["mm": MLMultiArray(pixelBuffer: mmPB, shape: sm)]
+    for i in 0..<3 { _ = try model.prediction(from: inps[i & 1], options: opts) }
+    var times: [Double] = []
+    for i in 0..<20 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: inps[i & 1], options: opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let m2 = availMB()
+    let avgS = times.reduce(0, +) / Double(times.count)
+    let minS = times.min() ?? avgS
+    let st = inspectHalf(mmPB)
+    return String(format: "load=%.1fms mem=%.0f->%.0f->%.0fMB avg=%.2fms min=%.2fms avg=%.2fT peak=%.2fT nan=%d inf=%d mean=%.4f max=%.3f",
+                  loadMs, m0, m1, m2, avgS * 1000.0, minS * 1000.0,
+                  BenchConfig.streamFlops / (avgS * 1e12), BenchConfig.streamFlops / (minS * 1e12),
+                  st.nan, st.inf, st.meanAbs, st.maxAbs)
+}
