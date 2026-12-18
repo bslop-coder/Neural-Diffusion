@@ -179,3 +179,50 @@ func runSyncStream(url: URL, int8Input: Bool) throws -> String {
                   BenchConfig.streamFlops / (avgS * 1e12), BenchConfig.streamFlops / (minS * 1e12),
                   st.nan, st.inf, st.meanAbs, st.maxAbs)
 }
+
+func runSyncAnima4(url: URL) throws -> String {
+    let flops = 549_755_813_888.0
+    let m0 = availMB()
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .all
+    let tLoad = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
+    let m1 = availMB()
+    let xPB = try makePixelBuffer(width: 1024, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let ctxPB = try makePixelBuffer(width: 512, height: 1024, format: kCVPixelFormatType_OneComponent16Half)
+    let cosPB = try makePixelBuffer(width: 1024, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let sinPB = try makePixelBuffer(width: 1024, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let modsPB = try makePixelBuffer(width: 2048, height: 36, format: kCVPixelFormatType_OneComponent16Half)
+    let yPB = try makePixelBuffer(width: 1024, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    fillHalf(xPB) { Float16(Float((($0 * 37) & 255) - 128) * 0.005) }
+    fillHalf(ctxPB) { Float16(Float((($0 * 19) & 255) - 128) * 0.005) }
+    fillHalf(cosPB) { Float16(cos(Float($0 % 1024) * 0.003)) }
+    fillHalf(sinPB) { Float16(sin(Float($0 % 1024) * 0.003)) }
+    fillHalf(modsPB) { Float16(Float((($0 * 13) & 255) - 128) * 0.0005) }
+    let inp = try MLDictionaryFeatureProvider(dictionary: [
+        "x": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, 2048, 1, 1024]))),
+        "ctx": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: ctxPB, shape: shapeNS([1, 1024, 1, 512]))),
+        "cos": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: cosPB, shape: shapeNS([1, 1, 64, 1024]))),
+        "sin": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: sinPB, shape: shapeNS([1, 1, 64, 1024]))),
+        "mods": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: modsPB, shape: shapeNS([1, 1, 36, 2048])))
+    ])
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["y": MLMultiArray(pixelBuffer: yPB, shape: shapeNS([1, 2048, 1, 1024]))]
+    let tw = CFAbsoluteTimeGetCurrent()
+    _ = try model.prediction(from: inp, options: opts)
+    let warmMs = (CFAbsoluteTimeGetCurrent() - tw) * 1000.0
+    var times: [Double] = []
+    for _ in 0..<5 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: inp, options: opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let m2 = availMB()
+    let avgS = times.reduce(0, +) / Double(times.count)
+    let minS = times.min() ?? avgS
+    let st = inspectHalf(yPB)
+    let est8 = avgS * 7.0 * 8.0
+    return String(format: "load=%.1fms mem=%.0f->%.0f->%.0fMB warm=%.1fms avg=%.1fms min=%.1fms avg=%.2fT peak=%.2fT est512_8st=%.2fs nan=%d inf=%d mean=%.4f",
+                  loadMs, m0, m1, m2, warmMs, avgS * 1000.0, minS * 1000.0, flops / (avgS * 1e12), flops / (minS * 1e12), est8, st.nan, st.inf, st.meanAbs)
+}

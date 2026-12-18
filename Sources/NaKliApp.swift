@@ -31,8 +31,7 @@ final class BenchVM: ObservableObject {
             }
         }
         let specs: [(String, Bool, Bool)] = [
-            ("dit_fp16", true, false), ("dit_w8a8", true, false),
-            ("stream_2in_qdq", false, true), ("stream_inmil_qdq", false, false), ("stream_dyn_qdq", false, false)
+            ("anima4_w8a16", false, false), ("anima4_hybrid", false, false), ("anima4_dyn", false, false)
         ]
         for (name, isDiT, i8In) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
@@ -43,7 +42,7 @@ final class BenchVM: ObservableObject {
             do {
                 let planStr = try await auditComputePlan(url: url, computeUnits: .all)
                 await MainActor.run { self.add(planStr) }
-                let res = try autoreleasepool { isDiT ? try runSyncDiT(url: url) : try runSyncStream(url: url, int8Input: i8In) }
+                let res = try autoreleasepool { try runSyncAnima4(url: url) }
                 let postMB = availMB()
                 await MainActor.run { self.add("\(res) | postUnload=\(Int(postMB))MB") }
             } catch {
