@@ -226,3 +226,44 @@ func runSyncAnima4(url: URL) throws -> String {
     return String(format: "load=%.1fms mem=%.0f->%.0f->%.0fMB warm=%.1fms avg=%.1fms min=%.1fms avg=%.2fT peak=%.2fT est512_8st=%.2fs nan=%d inf=%d mean=%.4f",
                   loadMs, m0, m1, m2, warmMs, avgS * 1000.0, minS * 1000.0, flops / (avgS * 1e12), flops / (minS * 1e12), est8, st.nan, st.inf, st.meanAbs)
 }
+
+func runSyncFastPath(url: URL, kind: Int) throws -> String {
+    let flops = 137_438_953_472.0
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .all
+    let tLoad = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
+    let xPB = try makePixelBuffer(width: 4096, height: 2048, format: kind == 1 ? kCVPixelFormatType_OneComponent8 : kCVPixelFormatType_OneComponent16Half)
+    if kind == 1 { fillInt8(xPB) { Int8(($0 & 63) - 32) } }
+    else { fillHalf(xPB) { Float16(Float(($0 & 63) - 32) * 0.02) } }
+    let sx = shapeNS(kind == 0 ? [1, 2048, 1, 4096] : [1, 1, 2048, 4096])
+    let sm = shapeNS(kind == 0 ? [1, 8192, 1, 4096] : [1, 1, 8192, 4096])
+    let mmPB = try makePixelBuffer(width: 4096, height: 8192, format: kCVPixelFormatType_OneComponent16Half)
+    let xVal = MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: sx))
+    var inps: [MLDictionaryFeatureProvider] = []
+    if kind == 1 {
+        let w0 = try makePixelBuffer(width: 2048, height: 8192, format: kCVPixelFormatType_OneComponent8)
+        let w1 = try makePixelBuffer(width: 2048, height: 8192, format: kCVPixelFormatType_OneComponent8)
+        fillInt8(w0) { Int8(($0 & 63) - 32) }
+        fillInt8(w1) { Int8((($0 + 17) & 63) - 32) }
+        let sw = shapeNS([1, 1, 8192, 2048])
+        inps = try [w0, w1].map { try MLDictionaryFeatureProvider(dictionary: ["w": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: $0, shape: sw)), "x": xVal]) }
+    } else {
+        inps = [try MLDictionaryFeatureProvider(dictionary: ["x": xVal])]
+    }
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["mm": MLMultiArray(pixelBuffer: mmPB, shape: sm)]
+    for i in 0..<3 { _ = try model.prediction(from: inps[i % inps.count], options: opts) }
+    var times: [Double] = []
+    for i in 0..<20 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: inps[i % inps.count], options: opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let avgS = times.reduce(0, +) / Double(times.count)
+    let minS = times.min() ?? avgS
+    let st = inspectHalf(mmPB)
+    return String(format: "load=%.1fms avg=%.2fms min=%.2fms avg=%.2fT peak=%.2fT nan=%d inf=%d mean=%.4f",
+                  loadMs, avgS * 1000.0, minS * 1000.0, flops / (avgS * 1e12), flops / (minS * 1e12), st.nan, st.inf, st.meanAbs)
+}

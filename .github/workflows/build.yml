@@ -37,7 +37,7 @@ jobs:
       - name: Export and compile Phase 0 models
         run: |
           mkdir -p build/mlpackages Models
-          python3 Scripts/export_phase1b_bench.py --out-dir build/mlpackages
+          python3 Scripts/export_phase1c_fastpath.py --out-dir build/mlpackages
           for pkg in build/mlpackages/*.mlpackage; do
             [ -d "$pkg" ] && xcrun coremlcompiler compile "$pkg" Models/
           done

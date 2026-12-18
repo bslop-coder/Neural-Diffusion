@@ -30,10 +30,10 @@ final class BenchVM: ObservableObject {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }
-        let specs: [(String, Bool, Bool)] = [
+        let specs: [(String, Int)] = [("fp_conv_w8a16", 0), ("fp_conv_w8a8", 0), ("fp_mm_scalar_2in", 1), ("fp_mm_scalar_inmil", 2), ("fp_mm_perch_inmil", 2), ("fp_mm_dyn_n8", 2)]
+        for (name, kind) in specs {
             ("anima4_w8a16", false, false), ("anima4_hybrid", false, false), ("anima4_dyn", false, false)
         ]
-        for (name, isDiT, i8In) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
             guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc", subdirectory: "Models") else {
                 await MainActor.run { self.add("ERR: missing \(name).mlmodelc") }
@@ -42,7 +42,7 @@ final class BenchVM: ObservableObject {
             do {
                 let planStr = try await auditComputePlan(url: url, computeUnits: .all)
                 await MainActor.run { self.add(planStr) }
-                let res = try autoreleasepool { try runSyncAnima4(url: url) }
+                let res = try autoreleasepool { try runSyncFastPath(url: url, kind: kind) }
                 let postMB = availMB()
                 await MainActor.run { self.add("\(res) | postUnload=\(Int(postMB))MB") }
             } catch {
