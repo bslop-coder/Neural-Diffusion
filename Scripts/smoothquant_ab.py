@@ -33,16 +33,18 @@ def q_targets(model):
 
 
 class QLinear(nn.Module):
-    def __init__(self, w, s_in, a_scale, dynamic_a8=False):
+    def __init__(self, w, s_in, a_scale, dynamic_a8=False, w8_only=False):
         super().__init__()
         w_s = w * s_in[None, :]
         ws = w_s.abs().max(dim=1, keepdim=True).values.clamp(min=1e-6) / 127.0
         self.register_buffer("wq", (torch.clamp(torch.round(w_s / ws), -127, 127) * ws).half())
         self.register_buffer("inv_s", (1.0 / s_in).half())
-        self.a_scale, self.dynamic_a8 = float(a_scale), dynamic_a8
+        self.a_scale, self.dynamic_a8, self.w8_only = float(a_scale), dynamic_a8, w8_only
 
     def forward(self, x):
         xs = (x.float() * self.inv_s.float()).half()
+        if self.w8_only:
+            return F.linear(xs.float(), self.wq.float()).half().float()
         sc = (xs.abs().max(dim=-1, keepdim=True).values.float().clamp(min=1e-4) / 127.0) if self.dynamic_a8 else self.a_scale
         xq = (torch.clamp(torch.round(xs.float() / sc), -127, 127) * sc).half()
         return F.linear(xq.float(), self.wq.float()).half().float()
@@ -133,12 +135,13 @@ def main():
     gc.collect()
     with safe_open(p, framework="pt", device="cpu") as f:
         bf16_sd = {k[22:]: f.get_tensor(k) for k in f.keys() if k.startswith("model.diffusion_model.") and not k.startswith("model.diffusion_model.llm_adapter.")}
-    for tag, al, dl2, dall, f16 in [("FP16_scaled", 0.0, False, False, True), ("SQ_a0.65_st", 0.65, False, False, False), ("SQ_a0.65_dynL2", 0.65, True, False, False), ("SQ_a0.65_dynAll", 0.65, False, True, False)]:
-        qm = build_quant_model(bf16_sd, 8.0, act_max, al, dyn_l2=dl2, fp16_only=f16)
-        if dall:
-            for mod in qm.modules():
-                if isinstance(mod, QLinear):
-                    mod.dynamic_a8 = True
+    for tag, al, w8o, hyb, pad in [("W8A16", 0.0, True, False, 1.0), ("SQ_st_1.25", 0.65, False, False, 1.25), ("Hybrid_st_W8A16", 0.65, False, True, 1.25)]:
+        qm = build_quant_model(bf16_sd, 8.0, act_max, al, dyn_l2=False, fp16_only=False)
+        for nm, mod in qm.named_modules():
+            if isinstance(mod, QLinear):
+                mod.a_scale *= pad
+                if w8o or (hyb and (nm.endswith(".mlp.layer2") or nm.endswith(".output_proj"))):
+                    mod.w8_only = True
         e_sq, _ = run_euler(qm, xt, ctx_t, steps=4, res_dtype=torch.float16, ln_eps=1e-6, ref_vs=ref_vs, tag=tag)
         st = metrics(e_ref, e_sq)
         print(f"4-step {tag:16s} cos={st['cos']:.5f} snr={st['snr']:5.2f}dB l2={st['l2']:.4f} max={st['mx']:.4f}")
