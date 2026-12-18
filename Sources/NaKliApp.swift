@@ -30,10 +30,11 @@ final class BenchVM: ObservableObject {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }
-        let specs: [(String, Int)] = [("fp_conv_w8a16", 0), ("fp_conv_w8a8", 0), ("fp_mm_scalar_2in", 1), ("fp_mm_scalar_inmil", 2), ("fp_mm_perch_inmil", 2), ("fp_mm_dyn_n8", 2)]
-        for (name, kind) in specs {
-            ("anima4_w8a16", false, false), ("anima4_hybrid", false, false), ("anima4_dyn", false, false)
+        let specs: [(String, Int)] = [
+            ("fp_conv_w8a16", 0), ("fp_conv_w8a8", 0), ("fp_mm_scalar_2in", 1),
+            ("fp_mm_scalar_inmil", 2), ("fp_mm_perch_inmil", 2), ("fp_mm_dyn_n8", 2)
         ]
+        for (name, kind) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
             guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc", subdirectory: "Models") else {
                 await MainActor.run { self.add("ERR: missing \(name).mlmodelc") }
@@ -59,17 +60,17 @@ struct ContentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("NaKli Phase 0").font(.headline)
+                Text("NaKli Fast-Path Test").font(.headline)
                 Spacer()
                 Text(String(format: "Avail %.0f MB", vm.memMB)).font(.caption).foregroundStyle(.secondary)
             }
             HStack(spacing: 10) {
-                Button(vm.running ? "Running..." : "Run Phase 0") { vm.start() }.buttonStyle(.borderedProminent).disabled(vm.running)
+                Button(vm.running ? "Running..." : "Run Bench") { vm.start() }.buttonStyle(.borderedProminent).disabled(vm.running)
                 Button("Copy Log") { UIPasteboard.general.string = vm.log }.buttonStyle(.bordered).disabled(vm.log.isEmpty)
                 Button("Clear") { vm.log = "" }.buttonStyle(.bordered).disabled(vm.running || vm.log.isEmpty)
             }
             ScrollView {
-                Text(vm.log.isEmpty ? "Tap Run Phase 0 to benchmark ANE FP16, W8A8 & QDQ streaming." : vm.log)
+                Text(vm.log.isEmpty ? "Tap Run Bench to test all 6 ANE fast paths." : vm.log)
                     .font(.system(size: 11, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
