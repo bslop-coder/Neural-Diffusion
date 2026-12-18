@@ -3,6 +3,14 @@ name: Build NaKli IPA
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'Sources/**'
+      - 'Models/**'
+      - 'project.yml'
+      - 'Entitlements.plist'
+      - 'Scripts/export_phase*.py'
+      - 'Scripts/requirements.txt'
+      - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
