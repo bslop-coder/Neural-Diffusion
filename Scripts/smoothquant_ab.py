@@ -86,15 +86,20 @@ def build_quant_model(bf16_sd, k_res, act_max, alpha, dyn_l2=False, fp16_only=Fa
     return m
 
 
-def run_euler(m, x0, ctx, steps=4, res_dtype=torch.float32, ln_eps=1e-6):
+def run_euler(m, x0, ctx, steps=4, res_dtype=torch.float32, ln_eps=1e-6, ref_vs=None, tag=None):
     x = x0.clone()
     us = [1.0 - i / steps for i in range(steps + 1)]
     sigmas = [(3.0 * u) / (1.0 + 2.0 * u) if u > 0 else 0.0 for u in us]
+    vs = []
     with torch.no_grad():
         for i in range(steps):
             v = m(x, torch.tensor([sigmas[i]], dtype=torch.float32), ctx, res_dtype=res_dtype, ln_eps=ln_eps)
+            vs.append(v)
+            if ref_vs is not None and tag is not None:
+                st = metrics(ref_vs[i], v)
+                print(f"  {tag} s{i} (t={sigmas[i]:.2f}) v_snr={st['snr']:5.2f}dB v_max={st['mx']:.3f}")
             x = x + (sigmas[i + 1] - sigmas[i]) * v
-    return x
+    return x, vs
 
 
 def main():
@@ -104,7 +109,7 @@ def main():
         with torch.device("meta"):
             ref = AnimaDiT().eval()
         ref.load_state_dict({k[22:]: f.get_tensor(k).float() for k in f.keys() if k.startswith("model.diffusion_model.") and not k.startswith("model.diffusion_model.llm_adapter.")}, strict=True, assign=True)
-    act_max, res_max, hooks = {}, [0.0] * 28, []
+    act_max, hooks = {}, []
     for nm, mod in q_targets(ref):
         def mk_h(n):
             def fn(_m, inp, _out):
@@ -112,46 +117,31 @@ def main():
                 act_max[n] = v if n not in act_max else torch.maximum(act_max[n], v)
             return fn
         hooks.append(mod.register_forward_hook(mk_h(nm)))
-    for bi, blk in enumerate(ref.blocks):
-        def mk_bh(idx):
-            def fn(_m, _inp, out):
-                res_max[idx] = max(res_max[idx], float(out.detach().abs().max().item()))
-            return fn
-        hooks.append(blk.register_forward_hook(mk_bh(bi)))
     with torch.no_grad():
-        for si, tv in enumerate([0.95, 0.75, 0.45, 0.15]):
+        for si in range(2):
             torch.manual_seed(si)
-            ref(torch.randn(1, 16, 1, 32, 32), torch.tensor([tv]), F.pad(torch.randn(1, 64, 1024) * ctx_rms, (0, 0, 0, 448)))
+            run_euler(ref, torch.randn(1, 16, 1, 32, 32), F.pad(torch.randn(1, 64, 1024) * ctx_rms, (0, 0, 0, 448)), steps=4)
     for h in hooks:
         h.remove()
-    print("Block residual abs_max:", [round(x, 1) for x in res_max])
-    ratios = sorted(((float(v.max() / v.median().clamp(min=1e-6)), k) for k, v in act_max.items()), reverse=True)[:10]
-    print("Top10 act outlier ratio:", [(round(r, 1), k) for r, k in ratios])
-    k_res = 8.0
-    print("Chosen residual K:", k_res)
     torch.manual_seed(99)
     xt = torch.randn(1, 16, 1, 32, 32)
     ctx_t = F.pad(torch.randn(1, 64, 1024) * ctx_rms, (0, 0, 0, 448))
-    tt = torch.tensor([0.6], dtype=torch.float32)
     with torch.no_grad():
-        y_ref = ref(xt, tt, ctx_t)
-        e_ref = run_euler(ref, xt, ctx_t, steps=4)
+        e_ref, ref_vs = run_euler(ref, xt, ctx_t, steps=4)
+    print(f"Ref norms: xt={xt.norm():.2f} e_ref={e_ref.norm():.2f}")
     del ref
     gc.collect()
     with safe_open(p, framework="pt", device="cpu") as f:
         bf16_sd = {k[22:]: f.get_tensor(k) for k in f.keys() if k.startswith("model.diffusion_model.") and not k.startswith("model.diffusion_model.llm_adapter.")}
-    cfgs = [("FP16_unscaled", 1.0, 0.0, False, True), ("FP16_scaled", k_res, 0.0, False, True), ("Naive_W8A8", k_res, 0.0, False, False), ("SQ_a0.35", k_res, 0.35, False, False), ("SQ_a0.50", k_res, 0.50, False, False), ("SQ_a0.65", k_res, 0.65, False, False), ("SQ_a0.75", k_res, 0.75, False, False), ("SQ_a0.65_dynL2", k_res, 0.65, True, False)]
-    for tag, kr, al, dl2, f16 in cfgs:
-        qm = build_quant_model(bf16_sd, kr, act_max, al, dyn_l2=dl2, fp16_only=f16)
-        with torch.no_grad():
-            yt = qm(xt, tt, ctx_t, res_dtype=torch.float16, ln_eps=1e-6)
-        st = metrics(y_ref, yt)
-        print(f"1-step {tag:16s} cos={st['cos']:.5f} snr={st['snr']:5.2f}dB l2={st['l2']:.4f} max={st['mx']:.4f} nan={st['nan']} inf={st['inf']}")
-        if tag == "SQ_a0.65":
-            with torch.no_grad():
-                e_sq = run_euler(qm, xt, ctx_t, steps=4, res_dtype=torch.float16, ln_eps=1e-6)
-            st2 = metrics(e_ref, e_sq)
-            print(f"4-step Euler {tag} cos={st2['cos']:.5f} snr={st2['snr']:5.2f}dB l2={st2['l2']:.4f} max={st2['mx']:.4f}")
+    for tag, al, dl2, dall, f16 in [("FP16_scaled", 0.0, False, False, True), ("SQ_a0.65_st", 0.65, False, False, False), ("SQ_a0.65_dynL2", 0.65, True, False, False), ("SQ_a0.65_dynAll", 0.65, False, True, False)]:
+        qm = build_quant_model(bf16_sd, 8.0, act_max, al, dyn_l2=dl2, fp16_only=f16)
+        if dall:
+            for mod in qm.modules():
+                if isinstance(mod, QLinear):
+                    mod.dynamic_a8 = True
+        e_sq, _ = run_euler(qm, xt, ctx_t, steps=4, res_dtype=torch.float16, ln_eps=1e-6, ref_vs=ref_vs, tag=tag)
+        st = metrics(e_ref, e_sq)
+        print(f"4-step {tag:16s} cos={st['cos']:.5f} snr={st['snr']:5.2f}dB l2={st['l2']:.4f} max={st['mx']:.4f}")
         del qm
         gc.collect()
 
