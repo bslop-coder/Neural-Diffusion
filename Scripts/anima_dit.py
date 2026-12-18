@@ -4,6 +4,17 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def safe_ln(x, eps=1e-6, fp16_ln=False):
+    if not fp16_ln:
+        return F.layer_norm(x.float(), (x.shape[-1],), eps=eps).to(x.dtype)
+    xh = x.half().float()
+    xc = (xh - xh.mean(dim=-1, keepdim=True).half().float()).half().float()
+    sl = xc.abs().amax(dim=-1, keepdim=True).clamp(min=1e-3).half().float()
+    xs = (xc / sl).half().float()
+    vr = (xs * xs).half().float().mean(dim=-1, keepdim=True).half().float()
+    return (xs * torch.rsqrt((vr + eps).half().float()).half().float()).half().float()
+
+
 class RMSNorm(nn.Module):
     def __init__(self, dim, eps=1e-6):
         super().__init__()
@@ -82,17 +93,17 @@ class DiTBlock(nn.Module):
         self.adaln_modulation_cross_attn = nn.Sequential(nn.SiLU(), nn.Linear(dim, lora_dim, bias=False), nn.Linear(lora_dim, 3 * dim, bias=False))
         self.adaln_modulation_mlp = nn.Sequential(nn.SiLU(), nn.Linear(dim, lora_dim, bias=False), nn.Linear(lora_dim, 3 * dim, bias=False))
 
-    def _mod(self, mod, emb, lora, x, ln_eps=1e-6):
+    def _mod(self, mod, emb, lora, x, ln_eps=1e-6, fp16_ln=False):
         sh, sc, gt = (mod(emb) + lora).chunk(3, dim=-1)
-        xn = F.layer_norm(x.float(), (x.shape[-1],), eps=ln_eps).to(emb.dtype)
+        xn = safe_ln(x, ln_eps, fp16_ln).to(emb.dtype)
         return xn * (1.0 + sc) + sh, gt
 
     def forward(self, x, emb, ctx, cos, sin, lora, res_dtype=torch.float32, ln_eps=1e-6):
-        xn, gt = self._mod(self.adaln_modulation_self_attn, emb, lora, x, ln_eps)
+        xn, gt = self._mod(self.adaln_modulation_self_attn, emb, lora, x, ln_eps, res_dtype == torch.float16)
         x = x.to(res_dtype) + gt.to(res_dtype) * self.self_attn(xn, None, cos, sin).to(res_dtype)
-        xn, gt = self._mod(self.adaln_modulation_cross_attn, emb, lora, x, ln_eps)
+        xn, gt = self._mod(self.adaln_modulation_cross_attn, emb, lora, x, ln_eps, res_dtype == torch.float16)
         x = x + gt.to(res_dtype) * self.cross_attn(xn, ctx).to(res_dtype)
-        xn, gt = self._mod(self.adaln_modulation_mlp, emb, lora, x, ln_eps)
+        xn, gt = self._mod(self.adaln_modulation_mlp, emb, lora, x, ln_eps, res_dtype == torch.float16)
         return x + gt.to(res_dtype) * self.mlp(xn).to(res_dtype)
 
 
@@ -135,9 +146,9 @@ class FinalLayer(nn.Module):
         self.linear = nn.Linear(dim, out_ch, bias=False)
         self.adaln_modulation = nn.Sequential(nn.SiLU(), nn.Linear(dim, lora_dim, bias=False), nn.Linear(lora_dim, 2 * dim, bias=False))
 
-    def forward(self, x, emb, lora, ln_eps=1e-6):
+    def forward(self, x, emb, lora, ln_eps=1e-6, fp16_ln=False):
         sh, sc = (self.adaln_modulation(emb) + lora[:, :, : 2 * x.shape[-1]]).chunk(2, dim=-1)
-        xn = F.layer_norm(x.float(), (x.shape[-1],), eps=ln_eps).to(emb.dtype)
+        xn = safe_ln(x, ln_eps, fp16_ln).to(emb.dtype)
         return self.linear(xn * (1.0 + sc) + sh)
 
 
@@ -159,5 +170,5 @@ class AnimaDiT(nn.Module):
         emb = self.t_embedding_norm(emb)
         for blk in self.blocks:
             x = blk(x, emb, ctx, cos, sin, lora, res_dtype=res_dtype, ln_eps=ln_eps)
-        out = self.final_layer(x.to(ctx.dtype), emb, lora, ln_eps=ln_eps)
+        out = self.final_layer(x.to(ctx.dtype), emb, lora, ln_eps=ln_eps, fp16_ln=(res_dtype == torch.float16))
         return out.view(b, h // 2, w // 2, 2, 2, 16).permute(0, 5, 1, 3, 2, 4).reshape(b, 16, 1, h, w)

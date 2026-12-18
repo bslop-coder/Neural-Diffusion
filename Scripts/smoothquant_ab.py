@@ -127,7 +127,7 @@ def main():
     print("Block residual abs_max:", [round(x, 1) for x in res_max])
     ratios = sorted(((float(v.max() / v.median().clamp(min=1e-6)), k) for k, v in act_max.items()), reverse=True)[:10]
     print("Top10 act outlier ratio:", [(round(r, 1), k) for r, k in ratios])
-    k_res = float(2 ** max(4, math.ceil(math.log2(max(max(res_max) / 256.0, 1.0)))))
+    k_res = 8.0
     print("Chosen residual K:", k_res)
     torch.manual_seed(99)
     xt = torch.randn(1, 16, 1, 32, 32)
@@ -140,16 +140,16 @@ def main():
     gc.collect()
     with safe_open(p, framework="pt", device="cpu") as f:
         bf16_sd = {k[22:]: f.get_tensor(k) for k in f.keys() if k.startswith("model.diffusion_model.") and not k.startswith("model.diffusion_model.llm_adapter.")}
-    cfgs = [("FP16_unscaled", 1.0, 0.0, False, True), ("FP16_scaled", k_res, 0.0, False, True), ("Naive_W8A8", k_res, 0.0, False, False), ("SQ_a0.50", k_res, 0.50, False, False), ("SQ_a0.65", k_res, 0.65, False, False), ("SQ_a0.75", k_res, 0.75, False, False), ("SQ_a0.65_dynL2", k_res, 0.65, True, False)]
+    cfgs = [("FP16_unscaled", 1.0, 0.0, False, True), ("FP16_scaled", k_res, 0.0, False, True), ("Naive_W8A8", k_res, 0.0, False, False), ("SQ_a0.35", k_res, 0.35, False, False), ("SQ_a0.50", k_res, 0.50, False, False), ("SQ_a0.65", k_res, 0.65, False, False), ("SQ_a0.75", k_res, 0.75, False, False), ("SQ_a0.65_dynL2", k_res, 0.65, True, False)]
     for tag, kr, al, dl2, f16 in cfgs:
         qm = build_quant_model(bf16_sd, kr, act_max, al, dyn_l2=dl2, fp16_only=f16)
         with torch.no_grad():
-            yt = qm(xt, tt, ctx_t, res_dtype=torch.float16, ln_eps=1e-5)
+            yt = qm(xt, tt, ctx_t, res_dtype=torch.float16, ln_eps=1e-6)
         st = metrics(y_ref, yt)
         print(f"1-step {tag:16s} cos={st['cos']:.5f} snr={st['snr']:5.2f}dB l2={st['l2']:.4f} max={st['mx']:.4f} nan={st['nan']} inf={st['inf']}")
         if tag == "SQ_a0.65":
             with torch.no_grad():
-                e_sq = run_euler(qm, xt, ctx_t, steps=4, res_dtype=torch.float16, ln_eps=1e-5)
+                e_sq = run_euler(qm, xt, ctx_t, steps=4, res_dtype=torch.float16, ln_eps=1e-6)
             st2 = metrics(e_ref, e_sq)
             print(f"4-step Euler {tag} cos={st2['cos']:.5f} snr={st2['snr']:5.2f}dB l2={st2['l2']:.4f} max={st2['mx']:.4f}")
         del qm
