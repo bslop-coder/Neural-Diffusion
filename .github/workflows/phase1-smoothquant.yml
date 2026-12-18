@@ -12,5 +12,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install --no-cache-dir torch safetensors huggingface_hub
-          python3 Scripts/smoothquant_ab.py
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir safetensors huggingface_hub
+          python3 -u Scripts/smoothquant_ab.py
