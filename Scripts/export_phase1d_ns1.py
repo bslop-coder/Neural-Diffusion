@@ -39,10 +39,10 @@ def export_chain_conv(out_dir):
     blk = prog.functions["main"]
     cops = [op for op in blk.operations if op.op_type == "conv"]
     with blk:
-        zp = mb.const(val=np.int8(0), before_op=cops[0])
-        st = mb.const(val=np.float16(0.05), before_op=cops[0])
         sc0 = [ScopeInfo(source=k, data=v) for k, v in cops[0].scopes.items() if k != ScopeSource.COREMLTOOLS_GRAPH_PASS]
         with mb.scope(*sc0):
+            zp = mb.const(val=np.int8(0), before_op=cops[0])
+            st = mb.const(val=np.float16(0.05), before_op=cops[0])
             dqx = mb.dequantize(input=mb.quantize(input=cops[0].x, scale=st, zero_point=zp, output_dtype="int8", before_op=cops[0]), scale=st, zero_point=zp, before_op=cops[0])
         for idx, op in enumerate(cops):
             sc = [ScopeInfo(source=k, data=v) for k, v in op.scopes.items() if k != ScopeSource.COREMLTOOLS_GRAPH_PASS]
