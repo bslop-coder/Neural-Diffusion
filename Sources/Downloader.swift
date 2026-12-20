@@ -145,7 +145,7 @@ extension BGDownloader {
         }
     }
 
-    func startAll() { dlQueue.async { for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil { self.pendingRetry.removeValue(forKey: id); self.startLocked(item) } } }
+    func startAll() { dlQueue.async { for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil { self.pendingRetry.removeValue(forKey: item.id); self.startLocked(item) } } }
     func start(_ item: DownloadSpec) { dlQueue.async { self.startLocked(item) } }
 
     func startLocked(_ item: DownloadSpec) {
