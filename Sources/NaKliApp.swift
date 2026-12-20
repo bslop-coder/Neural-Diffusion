@@ -30,11 +30,11 @@ final class BenchVM: ObservableObject {
                 UIApplication.shared.isIdleTimerDisabled = false
             }
         }
-        let specs: [(String, Int)] = [
-            ("ns1_2in_scalar", 0), ("ns1_const_scalar", 1), ("ns1_const_perch", 1),
-            ("chain8_mm_scalar", 2), ("chain8_mm_perch", 2), ("chain8_conv_w8a8", 3)
+        let specs: [(String, Int, Int)] = [
+            ("ab1_512_w8a8", 1, 1024), ("ab4_512_w8a8", 4, 1024),
+            ("ab1_1024_split", 1, 4096), ("ab1_1024_sdpa", 1, 4096), ("ab1_1024_noattn", 1, 4096)
         ]
-        for (name, kind) in specs {
+        for (name, nb, s) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
             guard let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc", subdirectory: "Models") else {
                 await MainActor.run { self.add("ERR: missing \(name).mlmodelc") }
@@ -43,7 +43,7 @@ final class BenchVM: ObservableObject {
             do {
                 let planStr = try await auditComputePlan(url: url, computeUnits: .all)
                 await MainActor.run { self.add(planStr) }
-                let res = try autoreleasepool { try runSyncFastPath(url: url, kind: kind) }
+                let res = try autoreleasepool { try runAnimaBlk(url: url, nb: nb, s: s) }
                 let postMB = availMB()
                 await MainActor.run { self.add("\(res) | postUnload=\(Int(postMB))MB") }
             } catch {
