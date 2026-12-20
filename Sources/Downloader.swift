@@ -3,7 +3,7 @@ import UIKit
 
 enum DownloadCatalog {
     static let items: [DownloadSpec] = [
-        DownloadSpec(id: "anima_dit", title: "Anima 2B 1.1 DiT", url: URL(string: "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-turbo-v1.1.safetensors")!, filename: "anima-turbo-v1.1.safetensors", kind: .safetensors, hfRepo: "circlestone-labs/Anima", hfPath: "split_files/diffusion_models/anima-turbo-v1.1.safetensors"),
+        DownloadSpec(id: "anima_dit", title: "Anima 2B 1.1 DiT", url: URL(string: "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-turbo-v1.1.safetensors")!, filename: "anima-turbo-v1.1.safetensors", kind: .safetensors, hfRepo: "circlestone-labs/Anima", hfPath: "split_files/diffusion_models/anima-turbo-v1.1.safetensors", sha256: "fba11953276b57edf59d1dc4f1857ac05aa079c56f982b4d7c20298d57d3f7eb", expectedBytes: 4_182_230_656),
         DownloadSpec(id: "wan_vae", title: "Wan 2.1 VAE", url: URL(string: "https://huggingface.co/circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors")!, filename: "qwen_image_vae.safetensors", kind: .safetensors, hfRepo: "circlestone-labs/Anima", hfPath: "split_files/vae/qwen_image_vae.safetensors"),
         DownloadSpec(id: "qwen_gguf", title: "Qwen3 0.6B Q8_0", url: URL(string: "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q8_0.gguf")!, filename: "Qwen3-0.6B-Q8_0.gguf", kind: .gguf, hfRepo: "Qwen/Qwen3-0.6B-GGUF", hfPath: "Qwen3-0.6B-Q8_0.gguf"),
         DownloadSpec(id: "t5_tok", title: "T5 Tokenizer", url: URL(string: "https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json")!, filename: "t5_tokenizer/tokenizer.json", kind: .json),
@@ -25,6 +25,7 @@ struct ItemProgress {
 
 final class BGDownloader: NSObject, ObservableObject {
     static let shared = BGDownloader()
+    static let chunkSize: Int64 = 128 * 1024 * 1024
     @Published var states: [String: ItemProgress] = [:]
     var bgCompletionHandler: (() -> Void)?
 
@@ -35,7 +36,6 @@ final class BGDownloader: NSObject, ObservableObject {
     var metaMap: [String: DownloadMeta] = [:]
     var retries: [String: Int] = [:]
     var baseOffset: [String: Int64] = [:]
-    var skipResume: Set<String> = []
     var lastBytes: [String: Int64] = [:]
     var lastSampleAt: [String: Date] = [:]
     var lastAdvanceAt: [String: Date] = [:]
@@ -55,17 +55,25 @@ final class BGDownloader: NSObject, ObservableObject {
         try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
         DownloadVerify.excludeBackup(modelsDir)
         if let files = try? fm.contentsOfDirectory(at: stagingDir, includingPropertiesForKeys: nil) {
-            for f in files where f.pathExtension == "chunk" { try? fm.removeItem(at: f) }
+            for f in files where f.pathExtension == "chunk" || f.pathExtension == "resume" { try? fm.removeItem(at: f) }
         }
         loadState()
+        for item in DownloadCatalog.items {
+            var m = metaMap[item.id] ?? DownloadMeta()
+            if let sz = item.expectedBytes, sz > 0 { m.expectedBytes = sz }
+            if let sha = item.sha256, !sha.isEmpty { m.sha256 = sha.lowercased() }
+            metaMap[item.id] = m
+        }
+        saveState()
         let cfg = URLSessionConfiguration.background(withIdentifier: "com.bslop.nakli.bgdl")
         cfg.isDiscretionary = false
         cfg.sessionSendsLaunchEvents = true
         cfg.waitsForConnectivity = true
         cfg.shouldUseExtendedBackgroundIdleMode = true
-        cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 1800
+        cfg.timeoutIntervalForRequest = 45
+        cfg.timeoutIntervalForResource = 300
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        DownloadLog.write("INIT")
         refreshStatesAndReconnect()
         startMonitor()
     }
@@ -116,42 +124,50 @@ extension BGDownloader {
             self.dlQueue.async {
                 var running: [String: URLSessionDownloadTask] = [:]
                 for case let dt as URLSessionDownloadTask in tasks {
-                    if let id = dt.taskDescription { running[id] = dt }
+                    guard let id = dt.taskDescription else { continue }
+                    let exp = self.metaMap[id]?.expectedBytes ?? -1
+                    if exp > Self.chunkSize && dt.originalRequest?.value(forHTTPHeaderField: "Range") == nil {
+                        dt.cancel(); DownloadLog.write("[\(id)] drop legacy whole-file task"); continue
+                    }
+                    running[id] = dt
                 }
                 self.activeTasks = running
                 for item in DownloadCatalog.items {
                     let ready = self.isReady(item)
                     let t = running[item.id]
                     let partSz = DownloadVerify.fileSize(self.partURL(for: item.id))
-                    let hasRes = self.fm.fileExists(atPath: self.resumeURL(for: item.id).path) || partSz > 0
-                    let base = self.baseOffset[item.id] ?? 0
+                    let base = self.baseOffset[item.id] ?? partSz
                     let exp = self.metaMap[item.id]?.expectedBytes ?? -1
                     let rx = t?.countOfBytesReceived ?? 0
-                    let tx = t?.countOfBytesExpectedToReceive ?? 0
                     self.setUI(item.id) { p in
-                        p.done = ready; p.active = (t != nil); p.paused = !ready && t == nil && hasRes
-                        if t != nil { p.written = base + rx; p.total = exp > 0 ? exp : (base + tx) }
+                        p.done = ready; p.active = (t != nil); p.paused = !ready && t == nil && partSz > 0
+                        if t != nil { p.written = base + rx; p.total = max(exp, 0) }
                         else if partSz > 0 { p.written = partSz; p.total = max(exp, 0) }
                     }
                 }
-                self.autoResumeInterruptedLocked()
+                for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil {
+                    if UserDefaults.standard.bool(forKey: "dl_wanted_\(item.id)") { self.startLocked(item) }
+                }
             }
         }
     }
 
-    func autoResumeInterruptedLocked() {
-        for item in DownloadCatalog.items where !isReady(item) && activeTasks[item.id] == nil {
-            if UserDefaults.standard.bool(forKey: "dl_wanted_\(item.id)") { startLocked(item) }
+    func startAll() {
+        dlQueue.async {
+            for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil {
+                self.pendingRetry.removeValue(forKey: item.id); self.startLocked(item)
+            }
         }
     }
 
-    func startAll() { dlQueue.async { for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil { self.pendingRetry.removeValue(forKey: item.id); self.startLocked(item) } } }
-    func start(_ item: DownloadSpec) { dlQueue.async { self.startLocked(item) } }
+    func start(_ item: DownloadSpec) {
+        dlQueue.async { self.pendingRetry.removeValue(forKey: item.id); self.startLocked(item) }
+    }
 
     func startLocked(_ item: DownloadSpec) {
         guard !isReady(item), activeTasks[item.id] == nil else { return }
         UserDefaults.standard.set(true, forKey: "dl_wanted_\(item.id)")
-        setUI(item.id) { p in p.active = true; p.paused = false; p.error = nil }
+        setUI(item.id) { p in p.active = true; p.paused = false; p.error = nil; p.note = "Starting..." }
         let m = metaMap[item.id]
         if let repo = item.hfRepo, let path = item.hfPath, (m?.sha256 == nil || (m?.expectedBytes ?? -1) <= 0) {
             fetchHFMeta(item, repo: repo, path: path)
@@ -163,9 +179,7 @@ extension BGDownloader {
     func fetchHFMeta(_ item: DownloadSpec, repo: String, path: String) {
         let parts = path.split(separator: "/")
         let dir = parts.count > 1 ? "/" + parts.dropLast().joined(separator: "/") : ""
-        guard let apiURL = URL(string: "https://huggingface.co/api/models/\(repo)/tree/main\(dir)") else {
-            launchLocked(item); return
-        }
+        guard let apiURL = URL(string: "https://huggingface.co/api/models/\(repo)/tree/main\(dir)") else { launchLocked(item); return }
         var req = URLRequest(url: apiURL, timeoutInterval: 15)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
@@ -178,9 +192,7 @@ extension BGDownloader {
                     if let lfs = hit["lfs"] as? [String: Any], let oid = lfs["oid"] as? String { m.sha256 = oid.lowercased() }
                     self.metaMap[item.id] = m; self.saveState()
                 }
-                if self.activeTasks[item.id] == nil && UserDefaults.standard.bool(forKey: "dl_wanted_\(item.id)") {
-                    self.launchLocked(item)
-                }
+                if self.activeTasks[item.id] == nil && UserDefaults.standard.bool(forKey: "dl_wanted_\(item.id)") { self.launchLocked(item) }
             }
         }.resume()
     }
@@ -189,39 +201,38 @@ extension BGDownloader {
         let id = item.id
         let m = metaMap[id] ?? DownloadMeta()
         let partSz = DownloadVerify.fileSize(partURL(for: id))
+        if m.expectedBytes > 0 && partSz >= m.expectedBytes {
+            verifyAndCommitLocked(item, expectedTotal: m.expectedBytes); return
+        }
         let rem = m.expectedBytes > 0 ? max(m.expectedBytes - partSz, 0) : 0
         if !DownloadVerify.hasDiskSpace(at: modelsDir, needed: rem) {
-            UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
-            setUI(id) { p in p.active = false; p.error = "Low disk space" }; return
+            failLocked(id, msg: "Low disk space", wipePart: false); return
         }
-        let rURL = resumeURL(for: id)
-        let task: URLSessionDownloadTask
-        if !skipResume.contains(id), let rData = try? Data(contentsOf: rURL), !rData.isEmpty {
-            baseOffset[id] = 0; task = session.downloadTask(withResumeData: rData)
-        } else if partSz > 0 {
-            var req = URLRequest(url: item.url)
-            req.setValue("bytes=\(partSz)-", forHTTPHeaderField: "Range")
-            if let etag = m.etag { req.setValue(etag, forHTTPHeaderField: "If-Range") }
-            baseOffset[id] = partSz; task = session.downloadTask(with: req)
+        var req = URLRequest(url: item.url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        if m.expectedBytes > Self.chunkSize {
+            let end = min(partSz + Self.chunkSize - 1, m.expectedBytes - 1)
+            req.setValue("bytes=\(partSz)-\(end)", forHTTPHeaderField: "Range")
+            baseOffset[id] = partSz
+            DownloadLog.write("[\(id)] REQ \(partSz)-\(end)/\(m.expectedBytes)")
         } else {
-            baseOffset[id] = 0; task = session.downloadTask(with: item.url)
+            baseOffset[id] = 0
+            DownloadLog.write("[\(id)] REQ full")
         }
-        skipResume.remove(id); pendingRetry.removeValue(forKey: id); lastAdvanceAt[id] = Date(); lastSampleAt[id] = Date(); lastBytes[id] = partSz; task.taskDescription = id; activeTasks[id] = task; task.resume()
+        let task = session.downloadTask(with: req)
+        pendingRetry.removeValue(forKey: id); lastAdvanceAt[id] = Date(); lastSampleAt[id] = Date(); lastBytes[id] = baseOffset[id] ?? 0
+        task.taskDescription = id; activeTasks[id] = task; task.resume()
     }
 
     func pauseAll() {
         dlQueue.async {
             for (id, task) in self.activeTasks {
                 UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
-                task.cancel { [weak self] data in
-                    guard let self else { return }
-                    self.dlQueue.async {
-                        if let data, !data.isEmpty { try? data.write(to: self.resumeURL(for: id), options: .atomic) }
-                        self.activeTasks.removeValue(forKey: id)
-                        let hasRes = (data != nil && !data!.isEmpty) || DownloadVerify.fileSize(self.partURL(for: id)) > 0
-                        self.setUI(id) { p in p.active = false; p.paused = hasRes }
-                    }
-                }
+                self.pendingRetry.removeValue(forKey: id)
+                task.cancel(); self.activeTasks.removeValue(forKey: id)
+                let partSz = DownloadVerify.fileSize(self.partURL(for: id))
+                self.setUI(id) { p in p.active = false; p.paused = partSz > 0; p.speedBPS = 0; p.note = "Paused" }
+                DownloadLog.write("[\(id)] PAUSE at \(partSz)")
             }
         }
     }
@@ -255,27 +266,48 @@ extension BGDownloader {
         if fm.fileExists(atPath: dst.path) { _ = try fm.replaceItemAt(dst, withItemAt: src) } else { try fm.moveItem(at: src, to: dst) }
     }
 
-    func failLocked(_ id: String, msg: String, wipePart: Bool) {
-        if wipePart { try? fm.removeItem(at: partURL(for: id)); metaMap[id]?.partBytes = 0; saveState() }
-        try? fm.removeItem(at: resumeURL(for: id)); UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
-        setUI(id) { p in p.active = false; p.verifying = false; p.paused = !wipePart; p.error = msg }
+    func verifyAndCommitLocked(_ item: DownloadSpec, expectedTotal: Int64) {
+        let id = item.id
+        let part = partURL(for: id)
+        var m = metaMap[id] ?? DownloadMeta()
+        DownloadLog.write("[\(id)] VERIFY start \(expectedTotal)")
+        setUI(id) { p in p.verifying = true; p.active = false; p.error = nil; p.note = "Verifying..." }
+        if let err = verifyBody(url: part, kind: item.kind, expectedLen: expectedTotal, expectedSHA: m.sha256) {
+            DownloadLog.write("[\(id)] VERIFY FAIL \(err)")
+            failLocked(id, msg: err, wipePart: true); return
+        }
+        do { try commit(src: part, to: destURL(for: item)) } catch {
+            DownloadLog.write("[\(id)] COMMIT FAIL \(error.localizedDescription)")
+            failLocked(id, msg: "Commit: \(error.localizedDescription)", wipePart: false); return
+        }
+        m.partBytes = 0; m.expectedBytes = DownloadVerify.fileSize(destURL(for: item)); metaMap[id] = m; saveState()
+        retries[id] = 0; UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
+        let doneSz = m.expectedBytes
+        DownloadLog.write("[\(id)] COMMIT OK \(doneSz)")
+        setUI(id) { p in p = ItemProgress(written: doneSz, total: doneSz, done: true) }
     }
 
-    func retryLocked(_ item: DownloadSpec, code: Int, wipePart: Bool, dropResume: Bool) {
+    func failLocked(_ id: String, msg: String, wipePart: Bool) {
+        if wipePart { try? fm.removeItem(at: partURL(for: id)); metaMap[id]?.partBytes = 0; saveState() }
+        UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
+        setUI(id) { p in p.active = false; p.verifying = false; p.paused = !wipePart && DownloadVerify.fileSize(self.partURL(for: id)) > 0; p.error = msg; p.speedBPS = 0 }
+    }
+
+    func retryLocked(_ item: DownloadSpec, msg: String, wipePart: Bool) {
         let id = item.id
-        if dropResume { skipResume.insert(id); try? fm.removeItem(at: resumeURL(for: id)) }
         if wipePart { try? fm.removeItem(at: partURL(for: id)); metaMap[id]?.partBytes = 0; saveState() }
         let n = (retries[id] ?? 0) + 1
-        guard n <= 5, UserDefaults.standard.bool(forKey: "dl_wanted_\(id)") else {
-            failLocked(id, msg: "Failed (HTTP \(code))", wipePart: false); return
+        guard n <= 8, UserDefaults.standard.bool(forKey: "dl_wanted_\(id)") else {
+            DownloadLog.write("[\(id)] GIVEUP \(msg)"); failLocked(id, msg: msg, wipePart: false); return
         }
         retries[id] = n
         let delay = n == 1 ? 1.0 : min(30.0, pow(2.0, Double(n))) + Double.random(in: 0...1.0)
         pendingRetry[id] = Date().addingTimeInterval(delay)
-        setUI(id) { p in p.active = false; p.verifying = false; p.paused = true; p.error = "Retry \(n)/5..." }
+        DownloadLog.write("[\(id)] RETRY \(n)/8 in \(Int(delay))s: \(msg)")
+        setUI(id) { p in p.active = false; p.verifying = false; p.paused = true; p.speedBPS = 0; p.error = "Retry \(n)/8: \(msg)" }
         dlQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.activeTasks[id] == nil, UserDefaults.standard.bool(forKey: "dl_wanted_\(id)") else { return }
-            self.startLocked(item)
+            self.pendingRetry.removeValue(forKey: id); self.startLocked(item)
         }
     }
 
@@ -296,10 +328,11 @@ extension BGDownloader {
         dlQueue.async {
             let id = item.id
             UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
-            self.activeTasks.removeValue(forKey: id)?.cancel()
+            self.pendingRetry.removeValue(forKey: id); self.activeTasks.removeValue(forKey: id)?.cancel()
             for u in [self.destURL(for: item), self.partURL(for: id), self.chunkURL(for: id), self.resumeURL(for: id)] { try? self.fm.removeItem(at: u) }
             self.metaMap.removeValue(forKey: id); self.saveState(); self.retries.removeValue(forKey: id)
             self.setUI(id) { p in p = ItemProgress() }
+            DownloadLog.write("[\(id)] DELETE")
         }
     }
 }
@@ -319,43 +352,52 @@ extension BGDownloader: URLSessionDownloadDelegate {
         guard let id = downloadTask.taskDescription, let item = spec(for: id) else { return }
         let chunk = chunkURL(for: id)
         try? fm.removeItem(at: chunk)
-        do { try fm.moveItem(at: location, to: chunk) } catch { let msg = error.localizedDescription; dlQueue.async { self.activeTasks.removeValue(forKey: id); self.failLocked(id, msg: "Move failed: \(msg)", wipePart: false) }; return }
+        do { try fm.moveItem(at: location, to: chunk) } catch {
+            let msg = error.localizedDescription
+            dlQueue.async { self.activeTasks.removeValue(forKey: id); DownloadLog.write("[\(id)] MOVE FAIL \(msg)"); self.retryLocked(item, msg: "Move: \(msg)", wipePart: false) }
+            return
+        }
         let http = downloadTask.response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         let cr = DownloadVerify.parseContentRange(http?.value(forHTTPHeaderField: "Content-Range"))
-        let etag = http?.value(forHTTPHeaderField: "ETag")
-        let respLen = http?.expectedContentLength ?? -1
+        let base = baseOffset[id] ?? 0
         dlQueue.async {
             self.activeTasks.removeValue(forKey: id)
-            guard code == 200 || code == 206 else {
-                try? self.fm.removeItem(at: chunk)
-                self.retryLocked(item, code: code, wipePart: code == 416, dropResume: code == 403 || code == 410 || code == 416); return
-            }
             let part = self.partURL(for: id)
+            let chunkSz = DownloadVerify.fileSize(chunk)
             var m = self.metaMap[id] ?? DownloadMeta()
             if code == 206 {
                 let pSz = DownloadVerify.fileSize(part)
-                guard let cr, cr.start == pSz, (m.expectedBytes <= 0 || cr.total == m.expectedBytes), DownloadVerify.append(src: chunk, to: part) else {
-                    try? self.fm.removeItem(at: chunk); self.retryLocked(item, code: code, wipePart: true, dropResume: true); return
+                guard let cr, cr.start == pSz, (m.expectedBytes <= 0 || cr.total == m.expectedBytes), chunkSz > 0, DownloadVerify.append(src: chunk, to: part) else {
+                    try? self.fm.removeItem(at: chunk)
+                    DownloadLog.write("[\(id)] 206 MISMATCH start=\(cr?.start ?? -1) pSz=\(pSz) chunk=\(chunkSz)")
+                    self.retryLocked(item, msg: "206 mismatch", wipePart: false); return
                 }
                 try? self.fm.removeItem(at: chunk)
+                m.expectedBytes = cr.total; m.partBytes = DownloadVerify.fileSize(part); self.metaMap[id] = m; self.saveState()
+                self.retries[id] = 0
+                DownloadLog.write("[\(id)] CHUNK OK \(m.partBytes)/\(m.expectedBytes)")
+                if m.partBytes < m.expectedBytes { self.launchLocked(item) } else { self.verifyAndCommitLocked(item, expectedTotal: m.expectedBytes) }
+            } else if code == 200 {
+                if base > 0 && chunkSz != m.expectedBytes {
+                    try? self.fm.removeItem(at: chunk)
+                    DownloadLog.write("[\(id)] unexpected 200 at base=\(base) sz=\(chunkSz)")
+                    self.retryLocked(item, msg: "Bad 200 on range", wipePart: false); return
+                }
+                do { try self.commit(src: chunk, to: part) } catch {
+                    try? self.fm.removeItem(at: chunk)
+                    self.retryLocked(item, msg: "Stage: \(error.localizedDescription)", wipePart: false); return
+                }
+                m.expectedBytes = m.expectedBytes > 0 ? m.expectedBytes : DownloadVerify.fileSize(part)
+                m.partBytes = DownloadVerify.fileSize(part); self.metaMap[id] = m; self.saveState()
+                self.retries[id] = 0
+                DownloadLog.write("[\(id)] FULL OK \(m.partBytes)")
+                self.verifyAndCommitLocked(item, expectedTotal: m.expectedBytes)
             } else {
-                do { try self.commit(src: chunk, to: part) } catch { try? self.fm.removeItem(at: chunk); self.retryLocked(item, code: code, wipePart: false, dropResume: true); return }
-                if m.expectedBytes <= 0 && respLen > 0 { m.expectedBytes = respLen }
+                try? self.fm.removeItem(at: chunk)
+                DownloadLog.write("[\(id)] HTTP \(code)")
+                self.retryLocked(item, msg: "HTTP \(code)", wipePart: code == 416)
             }
-            if let etag { m.etag = etag }
-            m.partBytes = DownloadVerify.fileSize(part); self.metaMap[id] = m; self.saveState()
-            let expTotal = cr?.total ?? (m.expectedBytes > 0 ? m.expectedBytes : (code == 200 ? respLen : -1))
-            self.setUI(id) { p in p.verifying = true; p.active = false; p.error = nil }
-            if let err = self.verifyBody(url: part, kind: item.kind, expectedLen: expTotal, expectedSHA: m.sha256) {
-                self.failLocked(id, msg: err, wipePart: true); return
-            }
-            do { try self.commit(src: part, to: self.destURL(for: item)) } catch { self.failLocked(id, msg: "Commit failed", wipePart: false); return }
-            try? self.fm.removeItem(at: self.resumeURL(for: id))
-            m.partBytes = 0; m.expectedBytes = DownloadVerify.fileSize(self.destURL(for: item)); self.metaMap[id] = m; self.saveState()
-            self.retries[id] = 0; UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
-            let doneSz = m.expectedBytes
-            self.setUI(id) { p in p = ItemProgress(written: doneSz, total: doneSz, active: false, paused: false, verifying: false, done: true, error: nil) }
         }
     }
 
@@ -366,15 +408,8 @@ extension BGDownloader: URLSessionDownloadDelegate {
         dlQueue.async {
             self.activeTasks.removeValue(forKey: id)
             guard ns.code != NSURLErrorCancelled else { return }
-            if code == 403 || code == 410 || code == 416 {
-                self.retryLocked(item, code: code, wipePart: code == 416, dropResume: true); return
-            }
-            if let rData = ns.userInfo[NSURLSessionDownloadTaskResumeData] as? Data, !rData.isEmpty {
-                try? rData.write(to: self.resumeURL(for: id), options: .atomic)
-                self.retryLocked(item, code: code, wipePart: false, dropResume: false)
-            } else {
-                self.retryLocked(item, code: code, wipePart: false, dropResume: true)
-            }
+            DownloadLog.write("[\(id)] ERR \(ns.domain):\(ns.code) http=\(code) \(ns.localizedDescription)")
+            self.retryLocked(item, msg: "Err \(ns.code) HTTP \(code)", wipePart: code == 416)
         }
     }
 

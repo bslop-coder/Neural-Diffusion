@@ -6,3 +6,4 @@ DerivedData/
 *.mlpackage
 Models/*.mlmodelc
 __pycache__/
+Info.plist

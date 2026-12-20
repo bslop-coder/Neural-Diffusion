@@ -85,3 +85,23 @@ enum DownloadVerify {
         } catch { return false }
     }
 }
+
+enum DownloadLog {
+    private static let q = DispatchQueue(label: "com.bslop.nakli.log")
+    static var url: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("download.log")
+    }
+    static func write(_ msg: String) {
+        q.async {
+            let line = "\(ISO8601DateFormatter().string(from: Date())) \(msg)\n"
+            guard let d = line.data(using: .utf8) else { return }
+            if !FileManager.default.fileExists(atPath: url.path) {
+                try? d.write(to: url, options: .atomic); return
+            }
+            guard let fh = try? FileHandle(forWritingTo: url) else { return }
+            defer { try? fh.close() }
+            try? fh.seekToEnd()
+            try? fh.write(contentsOf: d)
+        }
+    }
+}

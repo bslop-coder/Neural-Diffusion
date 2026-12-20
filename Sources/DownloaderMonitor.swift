@@ -72,15 +72,11 @@ extension BGDownloader {
 
     func recoverStalledLocked(id: String, task: URLSessionDownloadTask, note: String) {
         guard let item = spec(for: id) else { return }
+        DownloadLog.write("[\(id)] STALL RECOVER \(note)")
         setUI(id) { p in p.note = note }
-        task.cancel { [weak self] data in
-            guard let self else { return }
-            self.dlQueue.async {
-                if let data, !data.isEmpty { try? data.write(to: self.resumeURL(for: id), options: .atomic) }
-                self.activeTasks.removeValue(forKey: id)
-                if UserDefaults.standard.bool(forKey: "dl_wanted_\(id)") { self.startLocked(item) }
-            }
-        }
+        task.cancel()
+        activeTasks.removeValue(forKey: id)
+        if UserDefaults.standard.bool(forKey: "dl_wanted_\(id)") { startLocked(item) }
     }
 
     func pause(_ item: DownloadSpec) {
@@ -89,15 +85,11 @@ extension BGDownloader {
             UserDefaults.standard.set(false, forKey: "dl_wanted_\(id)")
             self.pendingRetry.removeValue(forKey: id)
             guard let task = self.activeTasks[id] else { return }
-            task.cancel { [weak self] data in
-                guard let self else { return }
-                self.dlQueue.async {
-                    if let data, !data.isEmpty { try? data.write(to: self.resumeURL(for: id), options: .atomic) }
-                    self.activeTasks.removeValue(forKey: id)
-                    let hasRes = (data != nil && !data!.isEmpty) || DownloadVerify.fileSize(self.partURL(for: id)) > 0
-                    self.setUI(id) { p in p.active = false; p.paused = hasRes; p.speedBPS = 0; p.note = "Paused" }
-                }
-            }
+            task.cancel()
+            self.activeTasks.removeValue(forKey: id)
+            let pSz = DownloadVerify.fileSize(self.partURL(for: id))
+            self.setUI(id) { p in p.active = false; p.paused = pSz > 0; p.speedBPS = 0; p.note = "Paused" }
+            DownloadLog.write("[\(id)] PAUSE at \(pSz)")
         }
     }
 
