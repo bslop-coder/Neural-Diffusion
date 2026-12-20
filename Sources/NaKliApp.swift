@@ -84,5 +84,6 @@ struct ContentView: View {
 
 @main
 struct NaKliApp: App {
+    @UIApplicationDelegateAdaptor(NaKliAppDelegate.self) private var appDelegate
     var body: some Scene { WindowGroup { ContentView() } }
 }
