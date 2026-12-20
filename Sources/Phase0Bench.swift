@@ -272,7 +272,7 @@ func runSyncFastPath(url: URL, kind: Int) throws -> String {
 
 func runAnimaBlk(url: URL, nb: Int, s: Int) throws -> String {
     let cfg = MLModelConfiguration()
-    cfg.computeUnits = .all
+    cfg.computeUnits = .cpuAndNeuralEngine
     let tLoad = CFAbsoluteTimeGetCurrent()
     let model = try MLModel(contentsOf: url, configuration: cfg)
     let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
@@ -285,7 +285,7 @@ func runAnimaBlk(url: URL, nb: Int, s: Int) throws -> String {
     fillHalf(ctxPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
     fillHalf(cosPB) { _ in Float16(1.0) }
     fillHalf(sinPB) { _ in Float16(0.0) }
-    let emb = try MLMultiArray(shape: shapeNS([1, 2048]), dataType: .float16)
+    let emb = try MLMultiArray(shape: shapeNS([1, 2048, 1, 1]), dataType: .float16)
     let ep = emb.dataPointer.assumingMemoryBound(to: Float16.self)
     for i in 0..<2048 { ep[i] = Float16(Float((i & 31) - 16) * 0.02) }
     let inp = try MLDictionaryFeatureProvider(dictionary: [

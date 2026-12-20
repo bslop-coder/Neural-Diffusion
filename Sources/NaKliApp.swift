@@ -31,8 +31,8 @@ final class BenchVM: ObservableObject {
             }
         }
         let specs: [(String, Int, Int)] = [
-            ("ab1_512_w8a8", 1, 1024), ("ab4_512_w8a8", 4, 1024),
-            ("ab1_1024_split", 1, 4096), ("ab1_1024_sdpa", 1, 4096), ("ab1_1024_noattn", 1, 4096)
+            ("b1_conv_gelu", 1, 1024), ("b2_plus_ln_ada", 1, 1024),
+            ("b3_plus_sdpa", 1, 1024), ("b4_plus_split", 1, 1024), ("b5_stdln_split", 1, 1024)
         ]
         for (name, nb, s) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
@@ -41,8 +41,9 @@ final class BenchVM: ObservableObject {
                 continue
             }
             do {
-                let planStr = try await auditComputePlan(url: url, computeUnits: .all)
+                let planStr = try await auditComputePlan(url: url, computeUnits: .cpuAndNeuralEngine)
                 await MainActor.run { self.add(planStr) }
+                if planStr.contains("Plan 0/") { await MainActor.run { self.add("SKIP (0% ANE)") }; continue }
                 let res = try autoreleasepool { try runAnimaBlk(url: url, nb: nb, s: s) }
                 let postMB = availMB()
                 await MainActor.run { self.add("\(res) | postUnload=\(Int(postMB))MB") }
