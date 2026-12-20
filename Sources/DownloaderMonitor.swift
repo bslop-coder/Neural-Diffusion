@@ -61,7 +61,7 @@ extension BGDownloader {
             setUI(id) { p in
                 p.written = bytes; p.total = total; p.active = true; p.paused = false; p.speedBPS = spd; p.note = note
             }
-            if idle >= 25 && task.state == .running {
+            if idle >= 45 && task.state == .running && (total <= 0 || bytes < total) {
                 let n = (stallCount[id] ?? 0) + 1
                 stallCount[id] = n
                 lastAdvanceAt[id] = now

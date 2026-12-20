@@ -228,22 +228,26 @@ extension BGDownloader {
 }
 
 extension BGDownloader {
-    func verifyBody(url: URL, kind: FileIntegrityKind, expectedLen: Int64, expectedSHA: String?) -> Bool {
+    func verifyBody(url: URL, kind: FileIntegrityKind, expectedLen: Int64, expectedSHA: String?) -> String? {
         let sz = DownloadVerify.fileSize(url)
-        if expectedLen > 0 && sz != expectedLen { return false }
-        let fmtOK: Bool
+        if expectedLen > 0 && sz != expectedLen { return "Size \(sz) != \(expectedLen)" }
         switch kind {
-        case .safetensors: fmtOK = SafeTensorsFile.validate(url: url)
+        case .safetensors:
+            do { _ = try SafeTensorsFile(url: url) } catch { return "ST: \(error.localizedDescription)" }
         case .gguf:
-            guard sz > 100_000_000, let fh = try? FileHandle(forReadingFrom: url) else { return false }
+            guard sz > 100_000_000, let fh = try? FileHandle(forReadingFrom: url) else { return "GGUF open/size" }
             defer { try? fh.close() }
-            fmtOK = (try? fh.read(upToCount: 4)) == Data([0x47, 0x47, 0x55, 0x46])
-        case .json: fmtOK = (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) } != nil
-        case .text: fmtOK = sz > 10
+            guard (try? fh.read(upToCount: 4)) == Data([0x47, 0x47, 0x55, 0x46]) else { return "GGUF magic" }
+        case .json:
+            guard (try? Data(contentsOf: url)).flatMap({ try? JSONSerialization.jsonObject(with: $0) }) != nil else { return "Bad JSON" }
+        case .text:
+            guard sz > 10 else { return "Short text" }
         }
-        guard fmtOK else { return false }
-        if let expectedSHA, !expectedSHA.isEmpty { return DownloadVerify.sha256Hex(url: url) == expectedSHA.lowercased() }
-        return true
+        if let expectedSHA, !expectedSHA.isEmpty {
+            let got = DownloadVerify.sha256Hex(url: url) ?? "nil"
+            if got != expectedSHA.lowercased() { return "SHA \(got.prefix(8)) != \(expectedSHA.prefix(8))" }
+        }
+        return nil
     }
 
     func commit(src: URL, to dst: URL) throws {
@@ -282,8 +286,8 @@ extension BGDownloader {
                 guard self.fm.fileExists(atPath: dst.path) else { continue }
                 self.setUI(item.id) { p in p.verifying = true; p.error = nil }
                 let m = self.metaMap[item.id] ?? DownloadMeta()
-                let ok = self.verifyBody(url: dst, kind: item.kind, expectedLen: m.expectedBytes, expectedSHA: m.sha256)
-                self.setUI(item.id) { p in p.verifying = false; p.done = ok; p.error = ok ? nil : "Corrupt file" }
+                let err = self.verifyBody(url: dst, kind: item.kind, expectedLen: m.expectedBytes, expectedSHA: m.sha256)
+                self.setUI(item.id) { p in p.verifying = false; p.done = (err == nil); p.error = err }
             }
         }
     }
@@ -343,8 +347,8 @@ extension BGDownloader: URLSessionDownloadDelegate {
             m.partBytes = DownloadVerify.fileSize(part); self.metaMap[id] = m; self.saveState()
             let expTotal = cr?.total ?? (m.expectedBytes > 0 ? m.expectedBytes : (code == 200 ? respLen : -1))
             self.setUI(id) { p in p.verifying = true; p.active = false; p.error = nil }
-            guard self.verifyBody(url: part, kind: item.kind, expectedLen: expTotal, expectedSHA: m.sha256) else {
-                self.failLocked(id, msg: "Verify failed (SHA/format)", wipePart: true); return
+            if let err = self.verifyBody(url: part, kind: item.kind, expectedLen: expTotal, expectedSHA: m.sha256) {
+                self.failLocked(id, msg: err, wipePart: true); return
             }
             do { try self.commit(src: part, to: self.destURL(for: item)) } catch { self.failLocked(id, msg: "Commit failed", wipePart: false); return }
             try? self.fm.removeItem(at: self.resumeURL(for: id))
