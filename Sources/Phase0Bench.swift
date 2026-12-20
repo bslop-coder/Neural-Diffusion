@@ -228,21 +228,23 @@ func runSyncAnima4(url: URL) throws -> String {
 }
 
 func runSyncFastPath(url: URL, kind: Int) throws -> String {
-    let flops = 137_438_953_472.0
+    let flops = kind >= 2 ? 274_877_906_944.0 : 137_438_953_472.0
+    let outN = kind >= 2 ? 2048 : 8192
     let cfg = MLModelConfiguration()
     cfg.computeUnits = .all
     let tLoad = CFAbsoluteTimeGetCurrent()
     let model = try MLModel(contentsOf: url, configuration: cfg)
     let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
-    let xPB = try makePixelBuffer(width: 4096, height: 2048, format: kind == 1 ? kCVPixelFormatType_OneComponent8 : kCVPixelFormatType_OneComponent16Half)
-    if kind == 1 { fillInt8(xPB) { Int8(($0 & 63) - 32) } }
+    let xI8 = kind == 0 || kind == 1
+    let xPB = try makePixelBuffer(width: 4096, height: 2048, format: xI8 ? kCVPixelFormatType_OneComponent8 : kCVPixelFormatType_OneComponent16Half)
+    if xI8 { fillInt8(xPB) { Int8(($0 & 63) - 32) } }
     else { fillHalf(xPB) { Float16(Float(($0 & 63) - 32) * 0.02) } }
-    let sx = shapeNS(kind == 0 ? [1, 2048, 1, 4096] : [1, 1, 2048, 4096])
-    let sm = shapeNS(kind == 0 ? [1, 8192, 1, 4096] : [1, 1, 8192, 4096])
-    let mmPB = try makePixelBuffer(width: 4096, height: 8192, format: kCVPixelFormatType_OneComponent16Half)
+    let sx = shapeNS(kind == 3 ? [1, 2048, 1, 4096] : [1, 1, 2048, 4096])
+    let sm = shapeNS(kind == 3 ? [1, outN, 1, 4096] : [1, 1, outN, 4096])
+    let mmPB = try makePixelBuffer(width: 4096, height: outN, format: kCVPixelFormatType_OneComponent16Half)
     let xVal = MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: sx))
     var inps: [MLDictionaryFeatureProvider] = []
-    if kind == 1 {
+    if kind == 0 {
         let w0 = try makePixelBuffer(width: 2048, height: 8192, format: kCVPixelFormatType_OneComponent8)
         let w1 = try makePixelBuffer(width: 2048, height: 8192, format: kCVPixelFormatType_OneComponent8)
         fillInt8(w0) { Int8(($0 & 63) - 32) }

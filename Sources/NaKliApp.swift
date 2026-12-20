@@ -31,8 +31,8 @@ final class BenchVM: ObservableObject {
             }
         }
         let specs: [(String, Int)] = [
-            ("fp_conv_w8a16", 0), ("fp_conv_w8a8", 0), ("fp_mm_scalar_2in", 1),
-            ("fp_mm_scalar_inmil", 2), ("fp_mm_perch_inmil", 2), ("fp_mm_dyn_n8", 2)
+            ("ns1_2in_scalar", 0), ("ns1_const_scalar", 1), ("ns1_const_perch", 1),
+            ("chain8_mm_scalar", 2), ("chain8_mm_perch", 2), ("chain8_conv_w8a8", 3)
         ]
         for (name, kind) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
