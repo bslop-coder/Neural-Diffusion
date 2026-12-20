@@ -19,6 +19,8 @@ struct ItemProgress {
     var verifying: Bool = false
     var done: Bool = false
     var error: String? = nil
+    var speedBPS: Int64 = 0
+    var note: String? = nil
 }
 
 final class BGDownloader: NSObject, ObservableObject {
@@ -34,6 +36,12 @@ final class BGDownloader: NSObject, ObservableObject {
     var retries: [String: Int] = [:]
     var baseOffset: [String: Int64] = [:]
     var skipResume: Set<String> = []
+    var lastBytes: [String: Int64] = [:]
+    var lastSampleAt: [String: Date] = [:]
+    var lastAdvanceAt: [String: Date] = [:]
+    var stallCount: [String: Int] = [:]
+    var monitorTimer: DispatchSourceTimer?
+    var pendingRetry: [String: Date] = [:]
 
     var modelsDir: URL { fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("NaKliModels", isDirectory: true) }
     var rawDir: URL { modelsDir.appendingPathComponent("raw", isDirectory: true) }
@@ -56,9 +64,10 @@ final class BGDownloader: NSObject, ObservableObject {
         cfg.waitsForConnectivity = true
         cfg.shouldUseExtendedBackgroundIdleMode = true
         cfg.timeoutIntervalForRequest = 60
-        cfg.timeoutIntervalForResource = 86400
+        cfg.timeoutIntervalForResource = 1800
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
         refreshStatesAndReconnect()
+        startMonitor()
     }
 
     func destURL(for spec: DownloadSpec) -> URL { rawDir.appendingPathComponent(spec.filename) }
@@ -136,7 +145,7 @@ extension BGDownloader {
         }
     }
 
-    func startAll() { dlQueue.async { for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil { self.startLocked(item) } } }
+    func startAll() { dlQueue.async { for item in DownloadCatalog.items where !self.isReady(item) && self.activeTasks[item.id] == nil { self.pendingRetry.removeValue(forKey: id); self.startLocked(item) } } }
     func start(_ item: DownloadSpec) { dlQueue.async { self.startLocked(item) } }
 
     func startLocked(_ item: DownloadSpec) {
@@ -197,7 +206,7 @@ extension BGDownloader {
         } else {
             baseOffset[id] = 0; task = session.downloadTask(with: item.url)
         }
-        skipResume.remove(id); task.taskDescription = id; activeTasks[id] = task; task.resume()
+        skipResume.remove(id); pendingRetry.removeValue(forKey: id); lastAdvanceAt[id] = Date(); lastSampleAt[id] = Date(); lastBytes[id] = partSz; task.taskDescription = id; activeTasks[id] = task; task.resume()
     }
 
     func pauseAll() {
@@ -257,7 +266,8 @@ extension BGDownloader {
             failLocked(id, msg: "Failed (HTTP \(code))", wipePart: false); return
         }
         retries[id] = n
-        let delay = min(30.0, pow(2.0, Double(n))) + Double.random(in: 0...1.0)
+        let delay = n == 1 ? 1.0 : min(30.0, pow(2.0, Double(n))) + Double.random(in: 0...1.0)
+        pendingRetry[id] = Date().addingTimeInterval(delay)
         setUI(id) { p in p.active = false; p.verifying = false; p.paused = true; p.error = "Retry \(n)/5..." }
         dlQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.activeTasks[id] == nil, UserDefaults.standard.bool(forKey: "dl_wanted_\(id)") else { return }
@@ -305,7 +315,7 @@ extension BGDownloader: URLSessionDownloadDelegate {
         guard let id = downloadTask.taskDescription, let item = spec(for: id) else { return }
         let chunk = chunkURL(for: id)
         try? fm.removeItem(at: chunk)
-        do { try fm.moveItem(at: location, to: chunk) } catch { return }
+        do { try fm.moveItem(at: location, to: chunk) } catch { let msg = error.localizedDescription; dlQueue.async { self.activeTasks.removeValue(forKey: id); self.failLocked(id, msg: "Move failed: \(msg)", wipePart: false) }; return }
         let http = downloadTask.response as? HTTPURLResponse
         let code = http?.statusCode ?? 0
         let cr = DownloadVerify.parseContentRange(http?.value(forHTTPHeaderField: "Content-Range"))

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ModelsView: View {
     @ObservedObject private var dl = BGDownloader.shared
+    @Environment(\.scenePhase) private var scenePhase
     @State private var diskText = ""
     @State private var ramText = ""
 
@@ -20,9 +21,9 @@ struct ModelsView: View {
     private func status(_ p: ItemProgress) -> String {
         if p.verifying { return "Verifying SHA-256..." }
         if p.done { return "Ready" }
-        if p.active { return "Downloading..." }
+        if p.active { return p.note ?? "Downloading..." }
         if let e = p.error { return e }
-        if p.paused { return "Paused" }
+        if p.paused { return p.note ?? "Paused" }
         return "Not downloaded"
     }
 
@@ -57,7 +58,10 @@ struct ModelsView: View {
                                 Text(fmt(p.total)).font(.caption2).foregroundStyle(.secondary)
                             }
                             HStack(spacing: 10) {
-                                if !p.done && !p.active && !p.verifying {
+                                if p.active {
+                                    Button("Pause") { dl.pause(item) }.font(.caption).buttonStyle(.bordered)
+                                    Button("Reconnect") { dl.forceRestart(item) }.font(.caption).buttonStyle(.bordered)
+                                } else if !p.done && !p.verifying {
                                     Button(p.paused ? "Resume" : "Get") { dl.start(item) }.font(.caption).buttonStyle(.bordered)
                                 }
                                 if p.done || p.paused || p.written > 0 || p.error != nil {
@@ -70,8 +74,11 @@ struct ModelsView: View {
                 }
             }
             .navigationTitle("Models")
-            .onAppear { refreshStats() }
-            .refreshable { refreshStats() }
+            .onAppear { refreshStats(); dl.onAppActive() }
+            .refreshable { refreshStats(); dl.onAppActive() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active { refreshStats(); dl.onAppActive() }
+            }
         }
     }
 }
