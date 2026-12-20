@@ -85,5 +85,12 @@ struct ContentView: View {
 @main
 struct NaKliApp: App {
     @UIApplicationDelegateAdaptor(NaKliAppDelegate.self) private var appDelegate
-    var body: some Scene { WindowGroup { ContentView() } }
+    var body: some Scene {
+        WindowGroup {
+            TabView {
+                ModelsView().tabItem { Label("Models", systemImage: "arrow.down.circle") }
+                ContentView().tabItem { Label("Bench", systemImage: "speedometer") }
+            }
+        }
+    }
 }
