@@ -1,4 +1,4 @@
-import argparse, gc, json, math, os
+import argparse, gc, json, math, os, time
 import coremltools as ct
 import coremltools.optimize as cto
 import numpy as np
@@ -143,6 +143,7 @@ def pscale(t):
     return float(max(q, 0.013) / 127.0)
 
 def export_chunk(sd, idxs, scales, out_dir, s, qt):
+    t0 = time.time()
     mod = Chunk(sd, idxs, qt).eval()
     with torch.no_grad():
         tr = torch.jit.trace(mod, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1), torch.randn(1, CTX, 1, TCTX), torch.ones(1, DH // 2, 1, s), torch.zeros(1, DH // 2, 1, s)))
@@ -171,7 +172,7 @@ def export_chunk(sd, idxs, scales, out_dir, s, qt):
     m = ct.convert(prog, source="milinternal", convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)
     nm = f"dit_b{idxs[0]:02d}_{idxs[-1]:02d}.mlpackage"
     cto.coreml.linear_quantize_weights(m, config=wcfg).save(os.path.join(out_dir, nm))
-    print("Saved:", nm)
+    print("Saved:", nm, f"({time.time() - t0:.1f}s)", flush=True)
     del mod, tr, prog, m
     gc.collect()
 
@@ -184,49 +185,60 @@ if __name__ == "__main__":
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--calib-h", type=int, default=512)
     ap.add_argument("--calib-w", type=int, default=512)
+    ap.add_argument("--mode", choices=("all", "meta", "chunks"), default="all")
+    ap.add_argument("--meta-in", default="")
+    ap.add_argument("--start", type=int, default=0)
+    ap.add_argument("--end", type=int, default=28)
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     hp, wp = args.h // 16, args.w // 16
     s = hp * wp
     sd = load_file(hf_hub_download("circlestone-labs/Anima", "split_files/diffusion_models/anima-turbo-v1.1.safetensors"), device="cpu")
-    stem = DiTStem(sd).eval()
-    head = DiTHead(sd, hp, wp).eval()
-    torch.manual_seed(0)
-    samples = []
-    with torch.no_grad():
-        chp, cwp = args.calib_h // 16, args.calib_w // 16
-        cs = chp * cwp
-        for tv in (0.92, 0.55, 0.18):
-            xs, es, ls = stem(torch.randn(1, 16, args.calib_h // 8, args.calib_w // 8), t_sin_vec(tv))
-            samples.append([xs, es, ls, torch.randn(1, CTX, 1, TCTX)])
-        dh = (DH // 6) * 2
-        dt = DH - 2 * dh
-        sr = torch.arange(0, dh, 2, dtype=torch.float32)[:dh // 2] / dh
-        hf = 1.0 / ((10000.0 * (4.0 ** (dh / (dh - 2)))) ** sr)
-        seq = torch.arange(max(chp, cwp), dtype=torch.float32)
-        et = torch.zeros(chp, cwp, dt // 2)
-        eh = torch.outer(seq[:chp], hf)[:, None, :].expand(chp, cwp, -1)
-        ew = torch.outer(seq[:cwp], hf)[None, :, :].expand(chp, cwp, -1)
-        ang = torch.cat([et, eh, ew], dim=-1).reshape(cs, DH // 2).T.view(1, DH // 2, 1, cs)
-        cos, sin = torch.cos(ang), torch.sin(ang)
-        scales = {}
-        for i in range(28):
-            blk = DiTBlk(sd, i, args.qt).eval()
-            st = []
-            for sp in samples:
-                sp[0] = blk(sp[0], sp[1], sp[2], sp[3], cos, sin, st)
-            for idx, nm in [(0, "fc1_in"), (1, "fc1_out"), (2, "fc2_in"), (3, "fc2_out")]:
-                scales[f"{i}_{nm}"] = max(pscale(x[idx]) for x in st)
-            del blk, st
-    vals = list(scales.values())
-    print("Calib scales min/med/max:", round(min(vals), 5), round(float(np.median(vals)), 5), round(max(vals), 5))
-    json.dump({"h": args.h, "w": args.w, "s": s, "chunk": args.chunk, "qt": args.qt, "scales": scales}, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
-    with torch.no_grad():
-        str_ = torch.jit.trace(stem, (torch.randn(1, 16, args.h // 8, args.w // 8), torch.randn(1, D, 1, 1)))
-        htr = torch.jit.trace(head, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1)))
-    ct.convert(str_, inputs=[ct.TensorType(name="x_lat", shape=(1, 16, args.h // 8, args.w // 8), dtype=np.float16), ct.TensorType(name="t_sin", shape=(1, D, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="x", dtype=np.float16), ct.TensorType(name="emb", dtype=np.float16), ct.TensorType(name="lora", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "dit_stem.mlpackage"))
-    ct.convert(htr, inputs=[ct.TensorType(name="x", shape=(1, D, 1, s), dtype=np.float16), ct.TensorType(name="emb", shape=(1, D, 1, 1), dtype=np.float16), ct.TensorType(name="lora", shape=(1, 3 * D, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="v_pred", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "dit_head.mlpackage"))
-    del stem, head, str_, htr, samples; gc.collect()
-    for start in range(0, 28, args.chunk):
-        export_chunk(sd, list(range(start, min(28, start + args.chunk))), scales, args.out_dir, s, args.qt)
-    print("Exported:", sorted(os.listdir(args.out_dir)))
+    if args.mode in ("all", "meta"):
+        stem = DiTStem(sd).eval()
+        head = DiTHead(sd, hp, wp).eval()
+        torch.manual_seed(0)
+        samples = []
+        with torch.no_grad():
+            chp, cwp = args.calib_h // 16, args.calib_w // 16
+            cs = chp * cwp
+            for tv in (0.92, 0.55, 0.18):
+                xs, es, ls = stem(torch.randn(1, 16, args.calib_h // 8, args.calib_w // 8), t_sin_vec(tv))
+                samples.append([xs, es, ls, torch.randn(1, CTX, 1, TCTX)])
+            dh = (DH // 6) * 2
+            dt = DH - 2 * dh
+            sr = torch.arange(0, dh, 2, dtype=torch.float32)[:dh // 2] / dh
+            hf = 1.0 / ((10000.0 * (4.0 ** (dh / (dh - 2)))) ** sr)
+            seq = torch.arange(max(chp, cwp), dtype=torch.float32)
+            et = torch.zeros(chp, cwp, dt // 2)
+            eh = torch.outer(seq[:chp], hf)[:, None, :].expand(chp, cwp, -1)
+            ew = torch.outer(seq[:cwp], hf)[None, :, :].expand(chp, cwp, -1)
+            ang = torch.cat([et, eh, ew], dim=-1).reshape(cs, DH // 2).T.view(1, DH // 2, 1, cs)
+            cos, sin = torch.cos(ang), torch.sin(ang)
+            scales = {}
+            for i in range(28):
+                blk = DiTBlk(sd, i, args.qt).eval()
+                st = []
+                for sp in samples:
+                    sp[0] = blk(sp[0], sp[1], sp[2], sp[3], cos, sin, st)
+                for idx, nm in [(0, "fc1_in"), (1, "fc1_out"), (2, "fc2_in"), (3, "fc2_out")]:
+                    scales[f"{i}_{nm}"] = max(pscale(x[idx]) for x in st)
+                del blk, st
+        vals = list(scales.values())
+        print("Calib scales min/med/max:", round(min(vals), 5), round(float(np.median(vals)), 5), round(max(vals), 5), flush=True)
+        json.dump({"h": args.h, "w": args.w, "s": s, "chunk": args.chunk, "qt": args.qt, "scales": scales}, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
+        with torch.no_grad():
+            str_ = torch.jit.trace(stem, (torch.randn(1, 16, args.h // 8, args.w // 8), torch.randn(1, D, 1, 1)))
+            htr = torch.jit.trace(head, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1)))
+            ct.convert(str_, inputs=[ct.TensorType(name="x_lat", shape=(1, 16, args.h // 8, args.w // 8), dtype=np.float16), ct.TensorType(name="t_sin", shape=(1, D, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="x", dtype=np.float16), ct.TensorType(name="emb", dtype=np.float16), ct.TensorType(name="lora", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "dit_stem.mlpackage"))
+            ct.convert(htr, inputs=[ct.TensorType(name="x", shape=(1, D, 1, s), dtype=np.float16), ct.TensorType(name="emb", shape=(1, D, 1, 1), dtype=np.float16), ct.TensorType(name="lora", shape=(1, 3 * D, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="v_pred", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "dit_head.mlpackage"))
+        del stem, head, str_, htr, samples
+        gc.collect()
+    else:
+        assert args.meta_in, "--meta-in required for --mode chunks"
+        scales = json.load(open(args.meta_in))["scales"]
+    if args.mode in ("all", "chunks"):
+        end_b = min(28, args.end)
+        for start in range(args.start, end_b, args.chunk):
+            export_chunk(sd, list(range(start, min(end_b, start + args.chunk))), scales, args.out_dir, s, args.qt)
+    print("Exported:", sorted(os.listdir(args.out_dir)), flush=True)
