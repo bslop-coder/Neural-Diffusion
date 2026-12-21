@@ -179,7 +179,9 @@ final class AnimaPipeline {
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
         let pngURL = outDir.appendingPathComponent("nakli_\(Int(Date().timeIntervalSince1970))_\(req.seed).png")
         try png.write(to: pngURL, options: .atomic)
-        let report = String(format: "TE %.2fs | DiT %.2fs | VAE %.2fs | Total %.2fs | RAM %.0fMB", tTE, tDiT, tVAE, tTE + tDiT + tVAE, availMB())
+        let lVar = lat.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(lat.count, 1))
+        let lMax = lat.reduce(Float(0)) { max($0, abs($1)) }
+        let report = String(format: "TE %.2fs | DiT %.2fs | VAE %.2fs | %.2fs | lat=%.2f/%.1f", tTE, tDiT, tVAE, tTE + tDiT + tVAE, sqrt(lVar), lMax)
         return GenResult(image: img, pngURL: pngURL, report: report)
     }
 }

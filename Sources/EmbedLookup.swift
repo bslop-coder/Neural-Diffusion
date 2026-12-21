@@ -82,15 +82,19 @@ enum AnimaAssets {
     }
 
     static func compiledModel(stem: String, assets: [String: URL], onStatus: (String) -> Void) throws -> URL {
-        let cached = compiledDir.appendingPathComponent("\(stem).mlmodelc", isDirectory: true)
-        if FileManager.default.fileExists(atPath: cached.appendingPathComponent("model.mil").path) { return cached }
         guard let src = assets[stem] else {
             throw NSError(domain: "NaKli.Assets", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing \(stem).mlpackage in Files/NaKli/Anima512"])
         }
         if src.pathExtension == "mlmodelc" { return src }
+        let cached = compiledDir.appendingPathComponent("\(stem).mlmodelc", isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: cached.appendingPathComponent("model.mil").path) {
+            let sDate = (try? src.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let cDate = (try? cached.appendingPathComponent("model.mil").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let sDate, let cDate, cDate >= sDate { return cached }
+        }
         onStatus("Compiling \(stem)...")
         let tmp = try MLModel.compileModel(at: src)
-        let fm = FileManager.default
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }
         return cached
