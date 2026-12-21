@@ -21,12 +21,10 @@ class DiTHeadFixed(nn.Module):
         y = self.lin(safe_ln_ch(x) * (1.0 + sc) + sh)
         return y.view(1, 2, 2, 16, self.hp, self.wp).permute(0, 3, 4, 1, 5, 2).reshape(1, 16, self.hp * 2, self.wp * 2)
 
-md = urllib.request.urlopen("https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/model_detection.py").read().decode()
-lines = md.splitlines()
-for i, ln in enumerate(lines):
+md = urllib.request.urlopen("https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/model_detection.py").read().decode().splitlines()
+for i, ln in enumerate(md):
     if '"anima"' in ln:
-        print("=== model_detection.py ===")
-        print("\n".join(lines[max(0, i-2):i+25]))
+        print("\n".join(md[i+22:i+55]))
         break
 
 os.makedirs("build/head_fix", exist_ok=True)
@@ -45,20 +43,13 @@ cos = torch.ones(1, DH // 2, 1, 1024)
 sin = torch.zeros(1, DH // 2, 1, 1024)
 with torch.no_grad():
     x32, e32, l32 = stem(x0, ts)
-    x16, e16, l16 = x32.half(), e32.half(), l32.half()
-    mx32, mx16 = 0.0, 0.0
+    mx32 = 0.0
     for i in range(28):
         blk = DiTBlk(sd, i, 256).eval()
         x32 = blk(x32, e32, l32, ctx, cos, sin)
-        b16 = blk.half()
-        x16 = b16(x16, e16, l16, ctx.half(), cos.half(), sin.half())
         a32 = float(x32.abs().max())
-        a16 = float(x16.float().abs().max())
-        mx32, mx16 = max(mx32, a32), max(mx16, a16)
-        if i % 7 == 0 or i >= 25 or not torch.isfinite(x16).all():
-            print(f"blk {i:02d}: f32_max={a32:.1f} f16_max={a16:.1f} f16_fin={bool(torch.isfinite(x16).all())}")
-        del blk, b16
+        mx32 = max(mx32, a32)
+        print(f"blk {i:02d}: f32_max={a32:.1f} std={float(x32.std()):.2f}")
+        del blk
     v32 = head(x32, e32, l32)
-    v16 = head.half()(x16, e16, l16).float()
-    c = F.cosine_similarity(v32.flatten(), v16.flatten(), dim=0).item()
-    print(f"MAX residual: f32={mx32:.1f} f16={mx16:.1f} | v32 std={v32.std():.3f} v16 std={v16.std():.3f} cos={c:.5f}")
+    print(f"MAX f32={mx32:.1f} | v32 min/max/std={float(v32.min()):.3f}/{float(v32.max()):.3f}/{float(v32.std()):.3f}")
