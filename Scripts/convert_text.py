@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 
-T, PAD_CTX = 128, 512
+PAD_CTX = 512
 
 def load_conv(w, b=None):
     w = w.float()
@@ -40,8 +40,9 @@ def rope_half(x, c, s):
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=2)
 
 class Qwen3Blk(nn.Module):
-    def __init__(self, sd, pfx, eps):
+    def __init__(self, sd, pfx, eps, seq_len):
         super().__init__()
+        self.T = seq_len
         self.n1 = RMSCh(sd[f"{pfx}.input_layernorm.weight"], eps)
         self.n2 = RMSCh(sd[f"{pfx}.post_attention_layernorm.weight"], eps)
         self.q = load_conv(sd[f"{pfx}.self_attn.q_proj.weight"])
@@ -56,6 +57,7 @@ class Qwen3Blk(nn.Module):
         self.scale = 1.0 / math.sqrt(128.0)
 
     def forward(self, x, c, s, mask):
+        T = self.T
         h = self.n1(x)
         qh = torch.split(self.qn(self.q(h).view(1, 16, 128, T)), 1, dim=1)
         kh = torch.split(self.kn(self.k(h).view(1, 8, 128, T)), 1, dim=1)
@@ -72,19 +74,21 @@ class Qwen3Blk(nn.Module):
         return x + self.down(F.silu(self.gate(h)) * self.up(h))
 
 class Qwen3Enc(nn.Module):
-    def __init__(self, sd, nl, eps):
+    def __init__(self, sd, nl, eps, seq_len):
         super().__init__()
-        self.blks = nn.ModuleList([Qwen3Blk(sd, f"model.layers.{i}", eps) for i in range(nl)])
+        self.T = seq_len
+        self.blks = nn.ModuleList([Qwen3Blk(sd, f"model.layers.{i}", eps, seq_len) for i in range(nl)])
         self.norm = RMSCh(sd["model.norm.weight"], eps)
     def forward(self, x, cos, sin, mask):
-        c, s = cos.view(1, 1, 64, T), sin.view(1, 1, 64, T)
+        c, s = cos.view(1, 1, 64, self.T), sin.view(1, 1, 64, self.T)
         for b in self.blks:
             x = b(x, c, s, mask)
         return self.norm(x)
 
 class AdapterAttn(nn.Module):
-    def __init__(self, sd, pfx):
+    def __init__(self, sd, pfx, seq_len):
         super().__init__()
+        self.T = seq_len
         self.q = load_conv(sd[f"{pfx}.q_proj.weight"])
         self.k = load_conv(sd[f"{pfx}.k_proj.weight"])
         self.v = load_conv(sd[f"{pfx}.v_proj.weight"])
@@ -93,6 +97,7 @@ class AdapterAttn(nn.Module):
         self.kn = RMSHead(sd[f"{pfx}.k_norm.weight"], 1e-6)
         self.scale = 1.0 / math.sqrt(64.0)
     def forward(self, x, ctx, c, s):
+        T = self.T
         qh = torch.split(self.qn(self.q(x).view(1, 16, 64, T)), 1, dim=1)
         kh = torch.split(self.kn(self.k(ctx).view(1, 16, 64, T)), 1, dim=1)
         vh = torch.split(self.v(ctx).view(1, 16, 64, T), 1, dim=1)
@@ -106,12 +111,12 @@ class AdapterAttn(nn.Module):
         return self.o(torch.cat(outs, dim=1))
 
 class AdapterBlk(nn.Module):
-    def __init__(self, sd, pfx):
+    def __init__(self, sd, pfx, seq_len):
         super().__init__()
         self.ns = RMSCh(sd[f"{pfx}.norm_self_attn.weight"], 1e-6)
-        self.sa = AdapterAttn(sd, f"{pfx}.self_attn")
+        self.sa = AdapterAttn(sd, f"{pfx}.self_attn", seq_len)
         self.nc = RMSCh(sd[f"{pfx}.norm_cross_attn.weight"], 1e-6)
-        self.ca = AdapterAttn(sd, f"{pfx}.cross_attn")
+        self.ca = AdapterAttn(sd, f"{pfx}.cross_attn", seq_len)
         self.nm = RMSCh(sd[f"{pfx}.norm_mlp.weight"], 1e-6)
         self.m0 = load_conv(sd[f"{pfx}.mlp.0.weight"], sd[f"{pfx}.mlp.0.bias"])
         self.m2 = load_conv(sd[f"{pfx}.mlp.2.weight"], sd[f"{pfx}.mlp.2.bias"])
@@ -122,31 +127,36 @@ class AdapterBlk(nn.Module):
         return x + self.m2(F.gelu(self.m0(self.nm(x))))
 
 class LLMAdapterMod(nn.Module):
-    def __init__(self, sd, nb=6):
+    def __init__(self, sd, seq_len, nb=6):
         super().__init__()
+        self.T = seq_len
         p = "model.diffusion_model.llm_adapter"
-        self.blks = nn.ModuleList([AdapterBlk(sd, f"{p}.blocks.{i}") for i in range(nb)])
+        self.blks = nn.ModuleList([AdapterBlk(sd, f"{p}.blocks.{i}", seq_len) for i in range(nb)])
         self.op = load_conv(sd[f"{p}.out_proj.weight"], sd[f"{p}.out_proj.bias"])
         self.norm = RMSCh(sd[f"{p}.norm.weight"], 1e-6)
     def forward(self, qwen_h, t5_emb, cos, sin):
-        c, s = cos.view(1, 1, 32, T), sin.view(1, 1, 32, T)
+        c, s = cos.view(1, 1, 32, self.T), sin.view(1, 1, 32, self.T)
         x = t5_emb
         for b in self.blks:
             x = b(x, qwen_h, c, s)
-        return F.pad(self.norm(self.op(x)), (0, PAD_CTX - T))
+        y = self.norm(self.op(x))
+        return F.pad(y, (0, PAD_CTX - self.T)) if self.T < PAD_CTX else y
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--seq-len", type=int, default=128)
     args = ap.parse_args()
+    T = args.seq_len
+    assert 1 <= T <= PAD_CTX, f"seq_len must be 1..{PAD_CTX}, got {T}"
     os.makedirs(args.out_dir, exist_ok=True)
     cfg = json.load(open(hf_hub_download("Qwen/Qwen3-0.6B", "config.json")))
     eps, theta, nl = float(cfg.get("rms_norm_eps", 1e-6)), float(cfg.get("rope_theta", 1000000.0)), int(cfg["num_hidden_layers"])
-    print("Qwen3 cfg:", nl, eps, theta)
+    print("Qwen3 cfg:", nl, eps, theta, "seq_len:", T, flush=True)
     json.dump({"num_layers": nl, "rms_norm_eps": eps, "rope_theta": theta, "seq_len": T, "pad_ctx": PAD_CTX}, open(os.path.join(args.out_dir, "text_meta.json"), "w"))
     qsd = load_file(hf_hub_download("circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors"), device="cpu")
     qsd["model.embed_tokens.weight"].to(torch.float16).contiguous().numpy().tofile(os.path.join(args.out_dir, "qwen3_embed_tokens.bin"))
-    qm = Qwen3Enc(qsd, nl, eps).eval()
+    qm = Qwen3Enc(qsd, nl, eps, T).eval()
     del qsd; gc.collect()
     with torch.no_grad():
         qtr = torch.jit.trace(qm, (torch.randn(1, 1024, 1, T), torch.ones(1, 64, 1, T), torch.zeros(1, 64, 1, T), torch.zeros(1, T, 1, T)))
@@ -154,14 +164,15 @@ if __name__ == "__main__":
     qml = ct.convert(qtr, inputs=qins, outputs=[ct.TensorType(name="hidden", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)
     wcfg = cto.coreml.OptimizationConfig(global_config=None, op_type_configs={"conv": cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", granularity="per_channel")})
     cto.coreml.linear_quantize_weights(qml, config=wcfg).save(os.path.join(args.out_dir, "qwen3_06b_w8a16.mlpackage"))
+    print("Saved qwen3_06b_w8a16.mlpackage", flush=True)
     del qm, qtr, qml; gc.collect()
     dsd = load_file(hf_hub_download("circlestone-labs/Anima", "split_files/diffusion_models/anima-turbo-v1.1.safetensors"), device="cpu")
     dsd["model.diffusion_model.llm_adapter.embed.weight"].to(torch.float16).contiguous().numpy().tofile(os.path.join(args.out_dir, "t5_embed_tokens.bin"))
-    am = LLMAdapterMod(dsd, 6).eval()
+    am = LLMAdapterMod(dsd, T, 6).eval()
     del dsd; gc.collect()
     with torch.no_grad():
         atr = torch.jit.trace(am, (torch.randn(1, 1024, 1, T), torch.randn(1, 1024, 1, T), torch.ones(1, 32, 1, T), torch.zeros(1, 32, 1, T)))
     ains = [ct.TensorType(name="qwen_h", shape=(1, 1024, 1, T), dtype=np.float16), ct.TensorType(name="t5_emb", shape=(1, 1024, 1, T), dtype=np.float16), ct.TensorType(name="cos", shape=(1, 32, 1, T), dtype=np.float16), ct.TensorType(name="sin", shape=(1, 32, 1, T), dtype=np.float16)]
     aml = ct.convert(atr, inputs=ains, outputs=[ct.TensorType(name="ctx", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)
     aml.save(os.path.join(args.out_dir, "llm_adapter.mlpackage"))
-    print("Exported:", sorted(os.listdir(args.out_dir)))
+    print("Exported:", sorted(os.listdir(args.out_dir)), flush=True)

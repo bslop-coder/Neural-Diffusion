@@ -22,6 +22,7 @@ struct GenResult {
 final class AnimaPipeline {
     private var ctxCache: [String: MLMultiArray] = [:]
     private var tokCache: [String: (q: Int, t: Int)] = [:]
+    private var lastTextSeqLen = 0
 
     private func err(_ msg: String) -> NSError {
         NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
@@ -73,26 +74,34 @@ final class AnimaPipeline {
         ditAssets: [String: URL],
         sharedAssets: [String: URL],
         onStatus: (String) -> Void
-    ) throws -> ([String: MLMultiArray], [String: (q: Int, t: Int)]) {
+    ) throws -> ([String: MLMultiArray], [String: (q: Int, t: Int)], Int) {
+        func find(_ k: String) -> URL? { ditAssets[k] ?? sharedAssets[k] }
+        var theta = 1_000_000.0
+        var textSeqLen = 128
+        if let metaU = find("text_meta.json"), let d = try? Data(contentsOf: metaU),
+           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+            if let th = (j["rope_theta"] as? NSNumber)?.doubleValue { theta = th }
+            if let sl = (j["seq_len"] as? NSNumber)?.intValue, sl > 0 { textSeqLen = sl }
+        }
+        if lastTextSeqLen != textSeqLen {
+            ctxCache.removeAll()
+            tokCache.removeAll()
+            lastTextSeqLen = textSeqLen
+        }
         var uniquePrompts: [String] = []
         for p in prompts where !uniquePrompts.contains(p) { uniquePrompts.append(p) }
         let need = uniquePrompts.filter { ctxCache[$0] == nil || tokCache[$0] == nil }
         if !need.isEmpty {
-            func find(_ k: String) -> URL? { ditAssets[k] ?? sharedAssets[k] }
             guard let qEmbURL = find("qwen3_embed_tokens.bin"),
                   let qTokURL = find("qwen3_tokenizer.json"),
                   let tEmbURL = find("t5_embed_tokens.bin"),
                   let tTokURL = find("t5_tokenizer.json") else {
                 throw err("Missing tokenizer or embed_tokens.bin in Files/NaKli/Anima512")
             }
-            var theta = 1_000_000.0
-            if let metaU = find("text_meta.json"), let d = try? Data(contentsOf: metaU),
-               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-               let th = (j["rope_theta"] as? NSNumber)?.doubleValue { theta = th }
             let qBPE = try Qwen3BPE(jsonURL: qTokURL)
             let tUni = try T5Unigram(jsonURL: tTokURL)
-            let (qc, qs) = try AnimaMath.rope1D(seqLen: 128, dim: 128, theta: theta)
-            let (tc, ts) = try AnimaMath.rope1D(seqLen: 128, dim: 64, theta: 10_000.0)
+            let (qc, qs) = try AnimaMath.rope1D(seqLen: textSeqLen, dim: 128, theta: theta)
+            let (tc, ts) = try AnimaMath.rope1D(seqLen: textSeqLen, dim: 64, theta: 10_000.0)
             var qHidden: [String: MLMultiArray] = [:]
             var qRawMap: [String: Int] = [:]
             try autoreleasepool {
@@ -100,10 +109,10 @@ final class AnimaPipeline {
                 let qModel = try loadSharedModel(stem: "qwen3_06b_w8a16", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
                 for p in need {
                     onStatus("Encoding text...")
-                    let (qids, qlen, qRaw) = qBPE.encode(p, maxLen: 128)
+                    let (qids, qlen, qRaw) = qBPE.encode(p, maxLen: textSeqLen)
                     qRawMap[p] = qRaw
-                    let x = try EmbedLookup.load(binURL: qEmbURL, tokenIDs: qids, dim: 1024, seqLen: 128)
-                    let mask = try AnimaMath.causalMask(seqLen: 128, validCount: qlen)
+                    let x = try EmbedLookup.load(binURL: qEmbURL, tokenIDs: qids, dim: 1024, seqLen: textSeqLen)
+                    let mask = try AnimaMath.causalMask(seqLen: textSeqLen, validCount: qlen)
                     let inp = try MLDictionaryFeatureProvider(dictionary: ["x": x, "cos": qc, "sin": qs, "mask": mask])
                     let out = try qModel.prediction(from: inp)
                     guard let h = out.featureValue(for: "hidden")?.multiArrayValue else { throw err("Missing hidden output") }
@@ -114,8 +123,8 @@ final class AnimaPipeline {
                 onStatus("Loading LLM Adapter...")
                 let aModel = try loadSharedModel(stem: "llm_adapter", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
                 for p in need {
-                    let (tids, tRaw) = tUni.encode(p, maxLen: 128)
-                    let te = try EmbedLookup.load(binURL: tEmbURL, tokenIDs: tids, dim: 1024, seqLen: 128)
+                    let (tids, tRaw) = tUni.encode(p, maxLen: textSeqLen)
+                    let te = try EmbedLookup.load(binURL: tEmbURL, tokenIDs: tids, dim: 1024, seqLen: textSeqLen)
                     let inp = try MLDictionaryFeatureProvider(dictionary: ["qwen_h": qHidden[p]!, "t5_emb": te, "cos": tc, "sin": ts])
                     let out = try aModel.prediction(from: inp)
                     guard let c = out.featureValue(for: "ctx")?.multiArrayValue else { throw err("Missing ctx output") }
@@ -135,7 +144,7 @@ final class AnimaPipeline {
             cOut[p] = ctxCache[p]!
             tOut[p] = tokCache[p] ?? (0, 0)
         }
-        return (cOut, tOut)
+        return (cOut, tOut, textSeqLen)
     }
 
     private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, lh: Int, lw: Int) throws -> [Float] {
@@ -263,7 +272,7 @@ final class AnimaPipeline {
         let useCFG = req.cfg > 1.001
         let t0 = CFAbsoluteTimeGetCurrent()
         let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
-        let (ctxMap, tokMap) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+        let (ctxMap, tokMap, textSeqLen) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
         let tTE = CFAbsoluteTimeGetCurrent() - t0
         if isCancelled() { throw err("Cancelled") }
         let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
@@ -317,11 +326,11 @@ final class AnimaPipeline {
         let lVar = lat.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(lat.count, 1))
         let lMax = lat.reduce(Float(0)) { max($0, abs($1)) }
         let (qTok, tTok) = tokMap[req.prompt] ?? (0, 0)
-        let qFlag = qTok > 128 ? "!" : ""
-        let tFlag = tTok > 128 ? "!" : ""
+        let qFlag = qTok > textSeqLen ? "!" : ""
+        let tFlag = tTok > textSeqLen ? "!" : ""
         let vaeTag = tileCount > 1 ? String(format: "VAE %.2fs(%dt)", tVAE, tileCount) : String(format: "VAE %.2fs", tVAE)
-        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d | tok=%d%@/%d%@ | lat=%.2f/%.1f",
-                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, qTok, qFlag, tTok, tFlag, sqrt(lVar), lMax)
+        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d | tok=%d%@/%d%@@%d | lat=%.2f/%.1f",
+                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, qTok, qFlag, tTok, tFlag, textSeqLen, sqrt(lVar), lMax)
         return GenResult(image: img, pngURL: pngURL, report: report)
     }
 }
