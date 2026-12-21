@@ -31,8 +31,8 @@ final class BenchVM: ObservableObject {
             }
         }
         let specs: [(String, Int, Int)] = [
-            ("q1024_t256", 1, 4096), ("q1024_t512", 1, 4096),
-            ("q1024_t1024", 1, 4096), ("q1024_t512_row", 1, 4096)
+            ("p1024_noattn", 1, 4096), ("p1024_row_full", 1, 4096),
+            ("p1024_caxis_t512", 1, 4096), ("p1024_caxis_t128", 1, 4096)
         ]
         for (name, nb, s) in specs {
             await MainActor.run { self.add("\n[\(name)]") }
