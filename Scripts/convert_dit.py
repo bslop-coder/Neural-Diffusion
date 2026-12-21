@@ -73,7 +73,7 @@ class DiTHead(nn.Module):
     def forward(self, x, emb, lora):
         sh, sc = (self.m2(self.m1(F.silu(emb))) + lora[:, :2 * D, :, :]).chunk(2, dim=1)
         y = self.lin(safe_ln_ch(x) * (1.0 + sc) + sh)
-        return y.view(1, 16, 2, 2, self.hp, self.wp).permute(0, 1, 4, 2, 5, 3).reshape(1, 16, self.hp * 2, self.wp * 2)
+        return y.view(1, 2, 2, 16, self.hp, self.wp).permute(0, 3, 4, 1, 5, 2).reshape(1, 16, self.hp * 2, self.wp * 2)
 
 class DiTBlk(nn.Module):
     def __init__(self, sd, i, qt):
@@ -139,7 +139,7 @@ def t_sin_vec(tval):
 
 def pscale(t):
     flat = t.detach().abs().float().reshape(-1)
-    q = torch.quantile(flat[::max(1, flat.numel() // 16384)], 0.9995).item()
+    q = torch.quantile(flat[::max(1, flat.numel() // 65536)], 0.9999).item()
     return float(max(q, 0.013) / 127.0)
 
 def export_chunk(sd, idxs, scales, out_dir, s, qt):
@@ -182,6 +182,8 @@ if __name__ == "__main__":
     ap.add_argument("--chunk", type=int, default=4)
     ap.add_argument("--qt", type=int, default=256)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--calib-h", type=int, default=512)
+    ap.add_argument("--calib-w", type=int, default=512)
     args = ap.parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
     hp, wp = args.h // 16, args.w // 16
@@ -192,11 +194,21 @@ if __name__ == "__main__":
     torch.manual_seed(0)
     samples = []
     with torch.no_grad():
+        chp, cwp = args.calib_h // 16, args.calib_w // 16
+        cs = chp * cwp
         for tv in (0.92, 0.55, 0.18):
-            xs, es, ls = stem(torch.randn(1, 16, args.h // 8, args.w // 8), t_sin_vec(tv))
+            xs, es, ls = stem(torch.randn(1, 16, args.calib_h // 8, args.calib_w // 8), t_sin_vec(tv))
             samples.append([xs, es, ls, torch.randn(1, CTX, 1, TCTX)])
-        cos = torch.ones(1, DH // 2, 1, s)
-        sin = torch.zeros(1, DH // 2, 1, s)
+        dh = (DH // 6) * 2
+        dt = DH - 2 * dh
+        sr = torch.arange(0, dh, 2, dtype=torch.float32)[:dh // 2] / dh
+        hf = 1.0 / ((10000.0 * (4.0 ** (dh / (dh - 2)))) ** sr)
+        seq = torch.arange(max(chp, cwp), dtype=torch.float32)
+        et = torch.zeros(chp, cwp, dt // 2)
+        eh = torch.outer(seq[:chp], hf)[:, None, :].expand(chp, cwp, -1)
+        ew = torch.outer(seq[:cwp], hf)[None, :, :].expand(chp, cwp, -1)
+        ang = torch.cat([et, eh, ew], dim=-1).reshape(cs, DH // 2).T.view(1, DH // 2, 1, cs)
+        cos, sin = torch.cos(ang), torch.sin(ang)
         scales = {}
         for i in range(28):
             blk = DiTBlk(sd, i, args.qt).eval()

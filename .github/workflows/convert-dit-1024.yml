@@ -1,0 +1,33 @@
+name: Convert Anima DiT 1024
+
+on:
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          mkdir -p build/dit_1024
+          python3 Scripts/convert_dit.py --h 1024 --w 1024 --chunk 2 --qt 128 --calib-h 512 --calib-w 512 --out-dir build/dit_1024
+          rm -rf ~/.cache/huggingface
+          cd build/dit_1024
+          zip -qry anima_dit_1024_p1.zip dit_meta.json dit_stem.mlpackage dit_b00_01.mlpackage dit_b02_03.mlpackage dit_b04_05.mlpackage dit_b06_07.mlpackage dit_b08_09.mlpackage dit_b10_11.mlpackage dit_b12_13.mlpackage
+          zip -qry anima_dit_1024_p2.zip dit_b14_15.mlpackage dit_b16_17.mlpackage dit_b18_19.mlpackage dit_b20_21.mlpackage dit_b22_23.mlpackage dit_b24_25.mlpackage dit_b26_27.mlpackage dit_head.mlpackage
+          ls -lh *.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-dit-1024-p1
+          path: build/dit_1024/anima_dit_1024_p1.zip
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-dit-1024-p2
+          path: build/dit_1024/anima_dit_1024_p2.zip
+          retention-days: 30
