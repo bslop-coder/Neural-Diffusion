@@ -89,6 +89,7 @@ struct NaKliApp: App {
     var body: some Scene {
         WindowGroup {
             TabView {
+                GenerateView().tabItem { Label("Generate", systemImage: "sparkles") }
                 ModelsView().tabItem { Label("Models", systemImage: "arrow.down.circle") }
                 ContentView().tabItem { Label("Bench", systemImage: "speedometer") }
             }

@@ -34,15 +34,10 @@ jobs:
       - name: Install Python dependencies
         run: python3 -m pip install --upgrade pip && pip install -r Scripts/requirements.txt
 
-      - name: Export and compile Phase 0 models
+      - name: Prepare Models folder
         run: |
-          mkdir -p build/mlpackages Models
-          python3 Scripts/export_caxis_attn.py --out-dir build/mlpackages
-          for pkg in build/mlpackages/*.mlpackage; do
-            [ -d "$pkg" ] && xcrun coremlcompiler compile "$pkg" Models/
-          done
-          rm -f Models/.gitkeep
-          ls -lh Models/
+          mkdir -p Models
+          touch Models/.gitkeep
 
       - name: Install XcodeGen
         run: xcodebuild -version && brew install xcodegen
