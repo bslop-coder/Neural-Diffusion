@@ -116,4 +116,21 @@ enum AnimaMath {
               let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: prov, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
         return UIImage(cgImage: cg)
     }
+
+    static func rgbPlanesToImage(_ rgb: [Float], w: Int, h: Int) -> UIImage? {
+        let plane = w * h
+        guard rgb.count >= 3 * plane else { return nil }
+        var rgba = [UInt8](repeating: 255, count: plane * 4)
+        for i in 0..<plane {
+            let o = i * 4
+            for c in 0..<3 {
+                let v = rgb[c * plane + i]
+                let u = v.isFinite ? max(0.0, min(255.0, (v * 0.5 + 0.5) * 255.0)) : 0.0
+                rgba[o + c] = UInt8(u)
+            }
+        }
+        guard let prov = CGDataProvider(data: Data(rgba) as CFData),
+              let cg = CGImage(width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: prov, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        return UIImage(cgImage: cg)
+    }
 }

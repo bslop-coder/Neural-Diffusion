@@ -50,23 +50,24 @@ final class Qwen3BPE {
         return syms
     }
 
-    func encode(_ text: String, maxLen: Int = 128) -> (ids: [Int], validCount: Int) {
+    func encode(_ text: String, maxLen: Int = 128) -> (ids: [Int], validCount: Int, rawCount: Int) {
         var out: [Int] = []
+        var rawCount = 0
         let nsRange = NSRange(text.startIndex..., in: text)
         for m in regex.matches(in: text, range: nsRange) {
             guard let r = Range(m.range, in: text) else { continue }
             var mapped = ""
             for b in text[r].utf8 { mapped.append(byteMap[Int(b)]) }
             for tok in bpe(mapped) {
-                if let id = vocab[tok] { out.append(id) }
-                if out.count >= maxLen { break }
+                if let id = vocab[tok] {
+                    rawCount += 1
+                    if out.count < maxLen { out.append(id) }
+                }
             }
-            if out.count >= maxLen { break }
         }
         let valid = max(1, min(out.count, maxLen))
         if out.count < maxLen { out.append(contentsOf: repeatElement(padID, count: maxLen - out.count)) }
-        else if out.count > maxLen { out = Array(out.prefix(maxLen)) }
-        return (out, valid)
+        return (out, valid, rawCount)
     }
 }
 
@@ -93,7 +94,7 @@ final class T5Unigram {
         self.maxPieceLen = min(maxL, 32)
     }
 
-    func encode(_ text: String, maxLen: Int = 128) -> [Int] {
+    func encode(_ text: String, maxLen: Int = 128) -> (ids: [Int], rawCount: Int) {
         let cleaned = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: "\u{2581}")
         var ids: [Int] = []
         if !cleaned.isEmpty {
@@ -123,9 +124,10 @@ final class T5Unigram {
             while cur > 0 { ids.append(tok[cur]); cur = prev[cur] }
             ids.reverse()
         }
+        let rawCount = ids.count + 1 // includes EOS token
         if ids.count >= maxLen { ids = Array(ids.prefix(maxLen - 1)) }
         ids.append(1)
         if ids.count < maxLen { ids.append(contentsOf: repeatElement(0, count: maxLen - ids.count)) }
-        return ids
+        return (ids, rawCount)
     }
 }

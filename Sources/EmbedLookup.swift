@@ -41,24 +41,61 @@ enum EmbedLookup {
     }
 }
 
+enum AnimaBucket {
+    static func name(width: Int, height: Int) -> String {
+        if width == 512 && height == 512 { return "Anima512" }
+        if width == 1024 && height == 1024 { return "Anima1024" }
+        return "Anima\(width)x\(height)"
+    }
+}
+
+struct BucketStatus {
+    var bucket: String
+    var chunkCount: Int
+    var coveredBlocks: Int
+    var hasStem: Bool
+    var hasHead: Bool
+    var missingShared: [String]
+    var ready: Bool
+    var summary: String
+}
+
 enum AnimaAssets {
-    static var rootDir: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Anima512", isDirectory: true)
+    static let sharedKeys = [
+        "qwen3_06b_w8a16",
+        "llm_adapter",
+        "vae_dec_512",
+        "qwen3_embed_tokens.bin",
+        "qwen3_tokenizer.json",
+        "t5_embed_tokens.bin",
+        "t5_tokenizer.json"
+    ]
+
+    static func rootDir(bucket: String = "Anima512") -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(bucket, isDirectory: true)
     }
 
-    static var compiledDir: URL {
+    static func compiledDir(bucket: String = "Anima512") -> URL {
         let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let u = appSup.appendingPathComponent("NaKliCompiled/Anima512", isDirectory: true)
+        let u = appSup.appendingPathComponent("NaKliCompiled/\(bucket)", isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         DownloadVerify.excludeBackup(u)
         return u
     }
 
-    static func scan() -> [String: URL] {
+    static func ensureDirs() {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: rootDir(bucket: "Anima512"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: rootDir(bucket: "Anima1024"), withIntermediateDirectories: true)
+    }
+
+    static func scan(bucket: String = "Anima512") -> [String: URL] {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        try? fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-        let bases = [rootDir, docs.appendingPathComponent("NaKliModels/Anima512", isDirectory: true)]
+        let root = rootDir(bucket: bucket)
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let bases = [root, docs.appendingPathComponent("NaKliModels/\(bucket)", isDirectory: true)]
         var found: [String: URL] = [:]
         for base in bases where fm.fileExists(atPath: base.path) {
             guard let en = fm.enumerator(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
@@ -66,10 +103,9 @@ enum AnimaAssets {
                 let name = u.lastPathComponent
                 let ext = u.pathExtension
                 if ext == "mlmodelc" || ext == "mlpackage" {
-                    let key = name
                     let stem = u.deletingPathExtension().lastPathComponent
                     if ext == "mlmodelc" || found[stem + ".mlmodelc"] == nil {
-                        found[key] = u
+                        found[name] = u
                         if found[stem] == nil || ext == "mlmodelc" { found[stem] = u }
                     }
                     en.skipDescendants()
@@ -81,19 +117,71 @@ enum AnimaAssets {
         return found
     }
 
-    static func compiledModel(stem: String, assets: [String: URL], onStatus: (String) -> Void) throws -> URL {
+    static func discoverChunks(in assets: [String: URL]) -> (stems: [String], covered: Set<Int>) {
+        var items: [(start: Int, end: Int, stem: String)] = []
+        var seen = Set<String>()
+        for k in assets.keys where !k.contains(".") && k.hasPrefix("dit_b") && seen.insert(k).inserted {
+            let parts = k.dropFirst(5).split(separator: "_")
+            guard let s = parts.first.flatMap({ Int($0) }), s >= 0 else { continue }
+            let e = parts.count >= 2 ? (Int(parts[1]) ?? s) : s
+            guard e >= s && e < 64 else { continue }
+            items.append((s, e, k))
+        }
+        items.sort { $0.start < $1.start }
+        var cov = Set<Int>()
+        for it in items {
+            for b in it.start...it.end { cov.insert(b) }
+        }
+        return (items.map(\.stem), cov)
+    }
+
+    static func status(bucket: String) -> BucketStatus {
+        let own = scan(bucket: bucket)
+        let shared = bucket == "Anima512" ? own : scan(bucket: "Anima512")
+        let (stems, cov) = discoverChunks(in: own)
+        let hasStem = own["dit_stem"] != nil
+        let hasHead = own["dit_head"] != nil
+        let missingShared = sharedKeys.filter { own[$0] == nil && shared[$0] == nil }
+        let missingBlocks = (0..<28).filter { !cov.contains($0) }
+        let ready = hasStem && hasHead && missingBlocks.isEmpty && missingShared.isEmpty
+        let summary: String
+        if ready {
+            summary = "\(bucket): ready (\(stems.count) chunks)"
+        } else if own.isEmpty {
+            summary = "\(bucket): empty"
+        } else {
+            var bits = ["\(cov.count)/28 blk"]
+            if !hasStem { bits.append("-stem") }
+            if !hasHead { bits.append("-head") }
+            if !missingShared.isEmpty { bits.append("-shared(\(missingShared.count))") }
+            summary = "\(bucket): " + bits.joined(separator: " ")
+        }
+        return BucketStatus(
+            bucket: bucket,
+            chunkCount: stems.count,
+            coveredBlocks: cov.count,
+            hasStem: hasStem,
+            hasHead: hasHead,
+            missingShared: missingShared,
+            ready: ready,
+            summary: summary
+        )
+    }
+
+    static func compiledModel(stem: String, assets: [String: URL], cacheBucket: String = "Anima512", onStatus: (String) -> Void) throws -> URL {
         guard let src = assets[stem] else {
-            throw NSError(domain: "NaKli.Assets", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing \(stem).mlpackage in Files/NaKli/Anima512"])
+            throw NSError(domain: "NaKli.Assets", code: -1, userInfo: [NSLocalizedDescriptionKey: "Missing \(stem).mlpackage in Files/NaKli/\(cacheBucket)"])
         }
         if src.pathExtension == "mlmodelc" { return src }
-        let cached = compiledDir.appendingPathComponent("\(stem).mlmodelc", isDirectory: true)
+        let cached = compiledDir(bucket: cacheBucket).appendingPathComponent("\(stem).mlmodelc", isDirectory: true)
         let fm = FileManager.default
         if fm.fileExists(atPath: cached.appendingPathComponent("model.mil").path) {
-            let sDate = (try? src.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            let sDate = (try? src.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                ?? (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             let cDate = (try? cached.appendingPathComponent("model.mil").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
             if let sDate, let cDate, cDate >= sDate { return cached }
         }
-        onStatus("Compiling \(stem)...")
+        onStatus("Compiling \(cacheBucket)/\(stem)...")
         let tmp = try MLModel.compileModel(at: src)
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }

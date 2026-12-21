@@ -21,26 +21,35 @@ struct GenResult {
 
 final class AnimaPipeline {
     private var ctxCache: [String: MLMultiArray] = [:]
-    private let chunks = ["dit_b00_03", "dit_b04_07", "dit_b08_11", "dit_b12_15", "dit_b16_19", "dit_b20_23", "dit_b24_27"]
+    private var tokCache: [String: (q: Int, t: Int)] = [:]
 
     private func err(_ msg: String) -> NSError {
         NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
-    private func loadModel(stem: String, assets: [String: URL], onStatus: (String) -> Void) throws -> MLModel {
-        let u = try AnimaAssets.compiledModel(stem: stem, assets: assets, onStatus: onStatus)
+    private func loadModel(stem: String, assets: [String: URL], cacheBucket: String, onStatus: (String) -> Void) throws -> MLModel {
+        let u = try AnimaAssets.compiledModel(stem: stem, assets: assets, cacheBucket: cacheBucket, onStatus: onStatus)
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
         return try MLModel(contentsOf: u, configuration: cfg)
     }
 
-    private func copyLatentToFP16(_ src: [Float], h: Int, w: Int) throws -> MLMultiArray {
-        let arr = try MLMultiArray(shape: [1, 16, NSNumber(value: h), NSNumber(value: w)], dataType: .float16)
+    private func loadSharedModel(stem: String, bucket: String, ditAssets: [String: URL], sharedAssets: [String: URL], onStatus: (String) -> Void) throws -> MLModel {
+        let useOwn = ditAssets[stem] != nil
+        return try loadModel(stem: stem, assets: useOwn ? ditAssets : sharedAssets, cacheBucket: useOwn ? bucket : "Anima512", onStatus: onStatus)
+    }
+
+    private func copyLatentTileToFP16(_ src: [Float], fullH: Int, fullW: Int, y0: Int, x0: Int, tileH: Int, tileW: Int) throws -> MLMultiArray {
+        let arr = try MLMultiArray(shape: [1, 16, NSNumber(value: tileH), NSNumber(value: tileW)], dataType: .float16)
         let sC = arr.strides[1].intValue, sH = arr.strides[2].intValue, sW = arr.strides[3].intValue
         let p = arr.dataPointer.assumingMemoryBound(to: Float16.self)
         for c in 0..<16 {
-            for y in 0..<h {
-                for x in 0..<w { p[c * sC + y * sH + x * sW] = Float16(src[(c * h + y) * w + x]) }
+            let cBase = c * fullH * fullW
+            let dC = c * sC
+            for y in 0..<tileH {
+                let sRow = cBase + (y0 + y) * fullW + x0
+                let dRow = dC + y * sH
+                for x in 0..<tileW { p[dRow + x * sW] = Float16(src[sRow + x]) }
             }
         }
         return arr
@@ -58,55 +67,75 @@ final class AnimaPipeline {
         return out
     }
 
-    private func encodePrompts(_ prompts: [String], assets: [String: URL], onStatus: (String) -> Void) throws -> [String: MLMultiArray] {
-        let need = prompts.filter { ctxCache[$0] == nil }
-        if need.isEmpty { return Dictionary(uniqueKeysWithValues: prompts.map { ($0, ctxCache[$0]!) }) }
-        guard let qEmbURL = assets["qwen3_embed_tokens.bin"],
-              let qTokURL = assets["qwen3_tokenizer.json"],
-              let tEmbURL = assets["t5_embed_tokens.bin"],
-              let tTokURL = assets["t5_tokenizer.json"] else {
-            throw err("Missing tokenizer or embed_tokens.bin in Files/NaKli/Anima512")
-        }
-        var theta = 1_000_000.0
-        if let metaU = assets["text_meta.json"], let d = try? Data(contentsOf: metaU),
-           let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-           let th = (j["rope_theta"] as? NSNumber)?.doubleValue { theta = th }
-        let qBPE = try Qwen3BPE(jsonURL: qTokURL)
-        let tUni = try T5Unigram(jsonURL: tTokURL)
-        let (qc, qs) = try AnimaMath.rope1D(seqLen: 128, dim: 128, theta: theta)
-        let (tc, ts) = try AnimaMath.rope1D(seqLen: 128, dim: 64, theta: 10_000.0)
-        var qHidden: [String: MLMultiArray] = [:]
-        try autoreleasepool {
-            onStatus("Loading Qwen3-0.6B...")
-            let qModel = try loadModel(stem: "qwen3_06b_w8a16", assets: assets, onStatus: onStatus)
-            for p in need {
-                onStatus("Encoding text...")
-                let (qids, qlen) = qBPE.encode(p, maxLen: 128)
-                let x = try EmbedLookup.load(binURL: qEmbURL, tokenIDs: qids, dim: 1024, seqLen: 128)
-                let mask = try AnimaMath.causalMask(seqLen: 128, validCount: qlen)
-                let inp = try MLDictionaryFeatureProvider(dictionary: ["x": x, "cos": qc, "sin": qs, "mask": mask])
-                let out = try qModel.prediction(from: inp)
-                guard let h = out.featureValue(for: "hidden")?.multiArrayValue else { throw err("Missing hidden output") }
-                qHidden[p] = h
+    private func encodePrompts(
+        _ prompts: [String],
+        bucket: String,
+        ditAssets: [String: URL],
+        sharedAssets: [String: URL],
+        onStatus: (String) -> Void
+    ) throws -> ([String: MLMultiArray], [String: (q: Int, t: Int)]) {
+        var uniquePrompts: [String] = []
+        for p in prompts where !uniquePrompts.contains(p) { uniquePrompts.append(p) }
+        let need = uniquePrompts.filter { ctxCache[$0] == nil || tokCache[$0] == nil }
+        if !need.isEmpty {
+            func find(_ k: String) -> URL? { ditAssets[k] ?? sharedAssets[k] }
+            guard let qEmbURL = find("qwen3_embed_tokens.bin"),
+                  let qTokURL = find("qwen3_tokenizer.json"),
+                  let tEmbURL = find("t5_embed_tokens.bin"),
+                  let tTokURL = find("t5_tokenizer.json") else {
+                throw err("Missing tokenizer or embed_tokens.bin in Files/NaKli/Anima512")
+            }
+            var theta = 1_000_000.0
+            if let metaU = find("text_meta.json"), let d = try? Data(contentsOf: metaU),
+               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let th = (j["rope_theta"] as? NSNumber)?.doubleValue { theta = th }
+            let qBPE = try Qwen3BPE(jsonURL: qTokURL)
+            let tUni = try T5Unigram(jsonURL: tTokURL)
+            let (qc, qs) = try AnimaMath.rope1D(seqLen: 128, dim: 128, theta: theta)
+            let (tc, ts) = try AnimaMath.rope1D(seqLen: 128, dim: 64, theta: 10_000.0)
+            var qHidden: [String: MLMultiArray] = [:]
+            var qRawMap: [String: Int] = [:]
+            try autoreleasepool {
+                onStatus("Loading Qwen3-0.6B...")
+                let qModel = try loadSharedModel(stem: "qwen3_06b_w8a16", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+                for p in need {
+                    onStatus("Encoding text...")
+                    let (qids, qlen, qRaw) = qBPE.encode(p, maxLen: 128)
+                    qRawMap[p] = qRaw
+                    let x = try EmbedLookup.load(binURL: qEmbURL, tokenIDs: qids, dim: 1024, seqLen: 128)
+                    let mask = try AnimaMath.causalMask(seqLen: 128, validCount: qlen)
+                    let inp = try MLDictionaryFeatureProvider(dictionary: ["x": x, "cos": qc, "sin": qs, "mask": mask])
+                    let out = try qModel.prediction(from: inp)
+                    guard let h = out.featureValue(for: "hidden")?.multiArrayValue else { throw err("Missing hidden output") }
+                    qHidden[p] = h
+                }
+            }
+            try autoreleasepool {
+                onStatus("Loading LLM Adapter...")
+                let aModel = try loadSharedModel(stem: "llm_adapter", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+                for p in need {
+                    let (tids, tRaw) = tUni.encode(p, maxLen: 128)
+                    let te = try EmbedLookup.load(binURL: tEmbURL, tokenIDs: tids, dim: 1024, seqLen: 128)
+                    let inp = try MLDictionaryFeatureProvider(dictionary: ["qwen_h": qHidden[p]!, "t5_emb": te, "cos": tc, "sin": ts])
+                    let out = try aModel.prediction(from: inp)
+                    guard let c = out.featureValue(for: "ctx")?.multiArrayValue else { throw err("Missing ctx output") }
+                    ctxCache[p] = c
+                    tokCache[p] = (qRawMap[p] ?? 0, tRaw)
+                }
+            }
+            if ctxCache.count > 16 {
+                let keep = Set(uniquePrompts)
+                ctxCache = ctxCache.filter { keep.contains($0.key) }
+                tokCache = tokCache.filter { keep.contains($0.key) }
             }
         }
-        try autoreleasepool {
-            onStatus("Loading LLM Adapter...")
-            let aModel = try loadModel(stem: "llm_adapter", assets: assets, onStatus: onStatus)
-            for p in need {
-                let tids = tUni.encode(p, maxLen: 128)
-                let te = try EmbedLookup.load(binURL: tEmbURL, tokenIDs: tids, dim: 1024, seqLen: 128)
-                let inp = try MLDictionaryFeatureProvider(dictionary: ["qwen_h": qHidden[p]!, "t5_emb": te, "cos": tc, "sin": ts])
-                let out = try aModel.prediction(from: inp)
-                guard let c = out.featureValue(for: "ctx")?.multiArrayValue else { throw err("Missing ctx output") }
-                ctxCache[p] = c
-            }
+        var cOut: [String: MLMultiArray] = [:]
+        var tOut: [String: (q: Int, t: Int)] = [:]
+        for p in uniquePrompts {
+            cOut[p] = ctxCache[p]!
+            tOut[p] = tokCache[p] ?? (0, 0)
         }
-        if ctxCache.count > 16 {
-            let keep = Set(prompts)
-            ctxCache = ctxCache.filter { keep.contains($0.key) }
-        }
-        return Dictionary(uniqueKeysWithValues: prompts.map { ($0, ctxCache[$0]!) })
+        return (cOut, tOut)
     }
 
     private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, lh: Int, lw: Int) throws -> [Float] {
@@ -124,13 +153,117 @@ final class AnimaPipeline {
         return copyFP16ToFloats(v, h: lh, w: lw)
     }
 
+    private func tileOffsets(total: Int, tile: Int, step: Int) -> [Int] {
+        if total <= tile { return [0] }
+        var offs: [Int] = []
+        var p = 0
+        while p + tile < total {
+            offs.append(p)
+            p += step
+        }
+        offs.append(total - tile)
+        return offs
+    }
+
+    private func feather1D(pos: Int, tilePx: Int, totalPx: Int, feather: Int) -> [Float] {
+        var w = [Float](repeating: 1.0, count: tilePx)
+        let f = min(feather, tilePx / 2)
+        if pos > 0 {
+            for i in 0..<f {
+                let t = (Float(i) + 0.5) / Float(f)
+                w[i] *= 0.5 - 0.5 * cos(Float.pi * t)
+            }
+        }
+        if pos + tilePx < totalPx {
+            for i in 0..<f {
+                let t = (Float(i) + 0.5) / Float(f)
+                w[tilePx - 1 - i] *= 0.5 - 0.5 * cos(Float.pi * t)
+            }
+        }
+        return w
+    }
+
+    private func decodeVAETiled(
+        lat: [Float],
+        lh: Int,
+        lw: Int,
+        vae: MLModel,
+        isCancelled: () -> Bool,
+        onStatus: (String) -> Void
+    ) throws -> (UIImage?, Int) {
+        let tileL = 64, stepL = 32
+        let tilePx = tileL * 8, featherPx = (tileL - stepL) * 8
+        guard lh >= tileL && lw >= tileL else {
+            throw err("Latent \(lw*8)x\(lh*8) smaller than vae_dec_512 tile")
+        }
+        let outW = lw * 8, outH = lh * 8
+        if lh == tileL && lw == tileL {
+            onStatus("Decoding VAE...")
+            let z = try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: tileL, tileW: tileL)
+            let vOut = try vae.prediction(from: MLDictionaryFeatureProvider(dictionary: ["z": z]))
+            guard let rgb = vOut.featureValue(for: "rgb")?.multiArrayValue else { throw err("Bad VAE output") }
+            return (AnimaMath.rgbToImage(rgb, w: outW, h: outH), 1)
+        }
+        let yOffs = tileOffsets(total: lh, tile: tileL, step: stepL)
+        let xOffs = tileOffsets(total: lw, tile: tileL, step: stepL)
+        let totalTiles = yOffs.count * xOffs.count
+        let plane = outW * outH
+        var acc = [Float](repeating: 0, count: 3 * plane)
+        var wSum = [Float](repeating: 0, count: plane)
+        var idx = 0
+        for y0 in yOffs {
+            for x0 in xOffs {
+                if isCancelled() { throw err("Cancelled") }
+                idx += 1
+                onStatus("Decoding VAE \(idx)/\(totalTiles)...")
+                try autoreleasepool {
+                    let z = try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: y0, x0: x0, tileH: tileL, tileW: tileL)
+                    let vOut = try vae.prediction(from: MLDictionaryFeatureProvider(dictionary: ["z": z]))
+                    guard let rgb = vOut.featureValue(for: "rgb")?.multiArrayValue else { throw err("Bad VAE output") }
+                    let sC = rgb.strides[1].intValue, sH = rgb.strides[2].intValue, sW = rgb.strides[3].intValue
+                    let ptr = rgb.dataPointer.assumingMemoryBound(to: Float16.self)
+                    let py0 = y0 * 8, px0 = x0 * 8
+                    let wy = feather1D(pos: py0, tilePx: tilePx, totalPx: outH, feather: featherPx)
+                    let wx = feather1D(pos: px0, tilePx: tilePx, totalPx: outW, feather: featherPx)
+                    for y in 0..<tilePx {
+                        let wRow = wy[y]
+                        let dstRow = (py0 + y) * outW + px0
+                        let srcRow = y * sH
+                        for x in 0..<tilePx {
+                            let w = wRow * wx[x]
+                            let d = dstRow + x
+                            let s = srcRow + x * sW
+                            wSum[d] += w
+                            acc[d] += w * Float(ptr[s])
+                            acc[plane + d] += w * Float(ptr[sC + s])
+                            acc[2 * plane + d] += w * Float(ptr[2 * sC + s])
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..<plane {
+            let inv = 1.0 / max(wSum[i], 1e-6)
+            acc[i] *= inv
+            acc[plane + i] *= inv
+            acc[2 * plane + i] *= inv
+        }
+        return (AnimaMath.rgbPlanesToImage(acc, w: outW, h: outH), totalTiles)
+    }
+
     func generate(_ req: GenRequest, isCancelled: () -> Bool, onStatus: (String) -> Void) throws -> GenResult {
-        let assets = AnimaAssets.scan()
+        let bucket = AnimaBucket.name(width: req.width, height: req.height)
+        let ditAssets = AnimaAssets.scan(bucket: bucket)
+        let sharedAssets = bucket == "Anima512" ? ditAssets : AnimaAssets.scan(bucket: "Anima512")
+        let (chunks, cov) = AnimaAssets.discoverChunks(in: ditAssets)
+        if let firstMiss = (0..<28).first(where: { !cov.contains($0) }) {
+            throw err("Incomplete \(bucket): missing DiT block \(firstMiss) (\(cov.count)/28)")
+        }
         let lh = req.height / 8, lw = req.width / 8
         let useCFG = req.cfg > 1.001
         let t0 = CFAbsoluteTimeGetCurrent()
         let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
-        let ctxMap = try encodePrompts(plist, assets: assets, onStatus: onStatus)
+        let (ctxMap, tokMap) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
         let tTE = CFAbsoluteTimeGetCurrent() - t0
         if isCancelled() { throw err("Cancelled") }
         let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
@@ -141,15 +274,18 @@ final class AnimaPipeline {
         }
         let tD0 = CFAbsoluteTimeGetCurrent()
         try autoreleasepool {
-            onStatus("Loading Anima DiT...")
-            let stem = try loadModel(stem: "dit_stem", assets: assets, onStatus: onStatus)
+            onStatus("Loading \(bucket) DiT (\(chunks.count) chunks)...")
+            let stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, onStatus: onStatus)
             var blks: [MLModel] = []
-            for nm in chunks { blks.append(try loadModel(stem: nm, assets: assets, onStatus: onStatus)) }
-            let head = try loadModel(stem: "dit_head", assets: assets, onStatus: onStatus)
+            blks.reserveCapacity(chunks.count)
+            for nm in chunks {
+                blks.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, onStatus: onStatus))
+            }
+            let head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, onStatus: onStatus)
             for i in 0..<req.steps {
                 if isCancelled() { throw err("Cancelled") }
                 onStatus("Step \(i + 1)/\(req.steps)...")
-                let xLat = try copyLatentToFP16(lat, h: lh, w: lw)
+                let xLat = try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                 let tSin = try AnimaMath.tSinVec(sigmas[i])
                 let vCond = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw)
                 let vFin: [Float]
@@ -165,23 +301,27 @@ final class AnimaPipeline {
         if isCancelled() { throw err("Cancelled") }
         let tV0 = CFAbsoluteTimeGetCurrent()
         var imgOpt: UIImage?
+        var tileCount = 1
         try autoreleasepool {
-            onStatus("Decoding VAE...")
-            let vae = try loadModel(stem: "vae_dec_512", assets: assets, onStatus: onStatus)
-            let z = try copyLatentToFP16(lat, h: lh, w: lw)
-            let vOut = try vae.prediction(from: MLDictionaryFeatureProvider(dictionary: ["z": z]))
-            guard let rgb = vOut.featureValue(for: "rgb")?.multiArrayValue else { throw err("Bad VAE output") }
-            imgOpt = AnimaMath.rgbToImage(rgb, w: req.width, h: req.height)
+            let vae = try loadSharedModel(stem: "vae_dec_512", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+            let (decoded, usedTiles) = try decodeVAETiled(lat: lat, lh: lh, lw: lw, vae: vae, isCancelled: isCancelled, onStatus: onStatus)
+            imgOpt = decoded
+            tileCount = usedTiles
         }
         guard let img = imgOpt, let png = img.pngData() else { throw err("PNG encode failed") }
         let tVAE = CFAbsoluteTimeGetCurrent() - tV0
         let outDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("NaKliOutputs", isDirectory: true)
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let pngURL = outDir.appendingPathComponent("nakli_\(Int(Date().timeIntervalSince1970))_\(req.seed).png")
+        let pngURL = outDir.appendingPathComponent("nakli_\(req.width)x\(req.height)_\(Int(Date().timeIntervalSince1970))_\(req.seed).png")
         try png.write(to: pngURL, options: .atomic)
         let lVar = lat.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(lat.count, 1))
         let lMax = lat.reduce(Float(0)) { max($0, abs($1)) }
-        let report = String(format: "TE %.2fs | DiT %.2fs | VAE %.2fs | %.2fs | lat=%.2f/%.1f", tTE, tDiT, tVAE, tTE + tDiT + tVAE, sqrt(lVar), lMax)
+        let (qTok, tTok) = tokMap[req.prompt] ?? (0, 0)
+        let qFlag = qTok > 128 ? "!" : ""
+        let tFlag = tTok > 128 ? "!" : ""
+        let vaeTag = tileCount > 1 ? String(format: "VAE %.2fs(%dt)", tVAE, tileCount) : String(format: "VAE %.2fs", tVAE)
+        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d | tok=%d%@/%d%@ | lat=%.2f/%.1f",
+                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, qTok, qFlag, tTok, tFlag, sqrt(lVar), lMax)
         return GenResult(image: img, pngURL: pngURL, report: report)
     }
 }
