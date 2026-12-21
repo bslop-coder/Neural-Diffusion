@@ -1,0 +1,33 @@
+name: Convert Anima Text Encoders
+
+on:
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          mkdir -p build/text
+          python3 Scripts/convert_text.py --out-dir build/text
+          python3 -c 'import shutil; from huggingface_hub import hf_hub_download; shutil.copy(hf_hub_download("Qwen/Qwen3-0.6B","tokenizer.json"),"build/text/qwen3_tokenizer.json")'
+          curl -fsSL -o build/text/t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+          cd build/text
+          zip -qry qwen3_bundle.zip qwen3_06b_w8a16.mlpackage qwen3_embed_tokens.bin qwen3_tokenizer.json text_meta.json
+          zip -qry llm_adapter_bundle.zip llm_adapter.mlpackage t5_embed_tokens.bin t5_tokenizer.json
+          ls -lh *.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qwen3-06b-w8a16
+          path: build/text/qwen3_bundle.zip
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llm-adapter-fp16
+          path: build/text/llm_adapter_bundle.zip
+          retention-days: 30
