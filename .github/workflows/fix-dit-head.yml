@@ -1,0 +1,23 @@
+name: Fix DiT Head and Check Residual
+
+on:
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          PYTHONPATH=Scripts python3 Scripts/fix_dit_head.py
+          cd build/head_fix && zip -qry dit_head_fixed.zip dit_head.mlpackage
+          ls -lh dit_head_fixed.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dit-head-fixed
+          path: build/head_fix/dit_head_fixed.zip
+          retention-days: 30
