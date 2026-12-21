@@ -1,0 +1,34 @@
+name: Convert Anima DiT 512
+
+on:
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          df -h
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          mkdir -p build/dit_512
+          python3 Scripts/convert_dit.py --h 512 --w 512 --chunk 4 --qt 256 --out-dir build/dit_512
+          rm -rf ~/.cache/huggingface
+          cd build/dit_512
+          zip -qry anima_dit_512_p1.zip dit_meta.json dit_stem.mlpackage dit_b00_03.mlpackage dit_b04_07.mlpackage dit_b08_11.mlpackage dit_b12_15.mlpackage
+          zip -qry anima_dit_512_p2.zip dit_b16_19.mlpackage dit_b20_23.mlpackage dit_b24_27.mlpackage dit_head.mlpackage
+          ls -lh *.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-dit-512-p1
+          path: build/dit_512/anima_dit_512_p1.zip
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-dit-512-p2
+          path: build/dit_512/anima_dit_512_p2.zip
+          retention-days: 30
