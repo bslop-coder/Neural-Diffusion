@@ -1,0 +1,24 @@
+name: Convert Qwen-Image VAE
+
+on:
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          mkdir -p build/vae
+          python3 Scripts/convert_vae.py --out-dir build/vae
+          cd build/vae && zip -qry vae_dec_512.mlpackage.zip vae_dec_512.mlpackage
+          ls -lh vae_dec_512.mlpackage.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vae-dec-512
+          path: build/vae/vae_dec_512.mlpackage.zip
+          retention-days: 30
