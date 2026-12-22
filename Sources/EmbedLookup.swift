@@ -86,8 +86,17 @@ enum AnimaAssets {
 
     static func ensureDirs() {
         let fm = FileManager.default
-        try? fm.createDirectory(at: rootDir(bucket: "Anima512"), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: rootDir(bucket: "Anima1024"), withIntermediateDirectories: true)
+        for b in ["AnimaMF", "Anima512", "Anima1024"] {
+            try? fm.createDirectory(at: rootDir(bucket: b), withIntermediateDirectories: true)
+        }
+    }
+
+    static func mfBuckets(in assets: [String: URL]) -> [Int] {
+        guard let u = assets["dit_meta.json"], let d = try? Data(contentsOf: u),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              (j["format"] as? String) == "mf",
+              let arr = j["buckets"] as? [NSNumber] else { return [] }
+        return arr.map(\.intValue).filter { $0 > 0 }.sorted()
     }
 
     static func scan(bucket: String = "Anima512") -> [String: URL] {
@@ -186,5 +195,51 @@ enum AnimaAssets {
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }
         return cached
+    }
+}
+
+struct ResSpec: Hashable, Identifiable {
+    let w: Int
+    let h: Int
+    var s: Int { (w / 16) * (h / 16) }
+    var id: String { "\(w)x\(h)" }
+    var label: String { "\(w)×\(h)" }
+    var ratio: String {
+        func g(_ a: Int, _ b: Int) -> Int { b == 0 ? a : g(b, a % b) }
+        let d = g(w, h)
+        return "\(w / d):\(h / d)"
+    }
+}
+
+enum AnimaRes {
+    static let all: [ResSpec] = [
+        ResSpec(w: 512, h: 512),
+        ResSpec(w: 768, h: 768),
+        ResSpec(w: 576, h: 1024),
+        ResSpec(w: 1024, h: 576),
+        ResSpec(w: 512, h: 1152),
+        ResSpec(w: 1152, h: 512),
+        ResSpec(w: 768, h: 1024),
+        ResSpec(w: 1024, h: 768),
+        ResSpec(w: 512, h: 1536),
+        ResSpec(w: 1536, h: 512),
+        ResSpec(w: 1024, h: 1024),
+        ResSpec(w: 512, h: 2048),
+        ResSpec(w: 2048, h: 512),
+    ]
+    static let presets: [ResSpec] = [
+        ResSpec(w: 512, h: 512),
+        ResSpec(w: 768, h: 768),
+        ResSpec(w: 1024, h: 1024),
+        ResSpec(w: 768, h: 1024),
+        ResSpec(w: 1024, h: 768),
+        ResSpec(w: 576, h: 1024),
+        ResSpec(w: 1024, h: 576),
+    ]
+    static func compatible(mfBuckets: [Int], has512: Bool, has1024: Bool) -> [ResSpec] {
+        let bs = Set(mfBuckets)
+        return all.filter { sp in
+            bs.contains(sp.s) || (has512 && sp.w == 512 && sp.h == 512) || (has1024 && sp.w == 1024 && sp.h == 1024)
+        }
     }
 }

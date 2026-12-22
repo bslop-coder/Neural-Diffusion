@@ -12,7 +12,7 @@ final class CancelBox {
 final class GenVM: ObservableObject {
     @Published var prompt = "a cute anime girl with silver hair in a sunlit flower garden, masterpiece"
     @Published var negative = ""
-    @Published var bucketSize: Int = 512
+    @Published var res = ResSpec(w: 512, h: 512)
     @Published var steps: Double = 8
     @Published var cfg: Double = 1.0
     @Published var shift: Double = 3.0
@@ -22,6 +22,8 @@ final class GenVM: ObservableObject {
     @Published var running = false
     @Published var image: UIImage?
     @Published var pngURL: URL?
+    @Published var statusMF: BucketStatus?
+    @Published var mfBuckets: [Int] = []
     @Published var status512: BucketStatus?
     @Published var status1024: BucketStatus?
     @Published var ramMB = availMB()
@@ -29,13 +31,49 @@ final class GenVM: ObservableObject {
     private let pipeline = AnimaPipeline()
     private let cancelBox = CancelBox()
 
-    var selectedStatus: BucketStatus? { bucketSize == 1024 ? status1024 : status512 }
-    var selectedReady: Bool { selectedStatus?.ready ?? false }
+    var compatibleRes: [ResSpec] {
+        AnimaRes.compatible(
+            mfBuckets: statusMF?.ready == true ? mfBuckets : [],
+            has512: status512?.ready == true,
+            has1024: status1024?.ready == true
+        )
+    }
+    var selectedReady: Bool { compatibleRes.contains(res) }
+    var availWidths: [Int] { Array(Set(compatibleRes.map(\.w))).sorted() }
+    var availHeights: [Int] { Array(Set(compatibleRes.map(\.h))).sorted() }
+
+    func pickWidth(_ tw: Int) {
+        let list = compatibleRes
+        guard let best = list.min(by: { abs($0.w - tw) * 10 + abs($0.h - res.h) < abs($1.w - tw) * 10 + abs($1.h - res.h) }) else { return }
+        res = best
+    }
+
+    func pickHeight(_ th: Int) {
+        let list = compatibleRes
+        guard let best = list.min(by: { abs($0.h - th) * 10 + abs($0.w - res.w) < abs($1.h - th) * 10 + abs($1.w - res.w) }) else { return }
+        res = best
+    }
+
+    func stepRes(_ delta: Int) {
+        let list = compatibleRes
+        guard !list.isEmpty else { return }
+        let idx = list.firstIndex(of: res) ?? 0
+        res = list[(idx + delta + list.count) % list.count]
+    }
+
+    func swapRes() {
+        let sw = ResSpec(w: res.h, h: res.w)
+        if compatibleRes.contains(sw) { res = sw }
+    }
 
     func checkAssets() {
         AnimaAssets.ensureDirs()
+        statusMF = AnimaAssets.status(bucket: "AnimaMF")
+        mfBuckets = AnimaAssets.mfBuckets(in: AnimaAssets.scan(bucket: "AnimaMF"))
         status512 = AnimaAssets.status(bucket: "Anima512")
         status1024 = AnimaAssets.status(bucket: "Anima1024")
+        let comp = compatibleRes
+        if !comp.isEmpty && !comp.contains(res) { res = comp[0] }
         ramMB = availMB()
     }
 
@@ -49,40 +87,28 @@ final class GenVM: ObservableObject {
         }
     }
 
-    func cancel() {
-        cancelBox.set(true)
-        status = "Cancelling..."
-    }
+    func cancel() { cancelBox.set(true); status = "Cancelling..." }
 
     func generate() {
         guard !running else { return }
-        running = true
-        cancelBox.set(false)
-        report = ""
-        status = "Starting..."
+        running = true; cancelBox.set(false); report = ""; status = "Starting..."
         UIApplication.shared.isIdleTimerDisabled = true
         let seed = UInt64(seedText.trimmingCharacters(in: .whitespaces)) ?? 42
-        let req = GenRequest(prompt: prompt, negative: negative, width: bucketSize, height: bucketSize, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed)
+        let req = GenRequest(prompt: prompt, negative: negative, width: res.w, height: res.h, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed)
         Task.detached(priority: .userInitiated) {
             do {
-                let res = try self.pipeline.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
+                let r = try self.pipeline.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
                     Task { @MainActor in self.status = msg; self.ramMB = availMB() }
                 }
                 await MainActor.run {
-                    self.image = res.image
-                    self.pngURL = res.pngURL
-                    self.report = res.report
-                    self.status = "Done"
-                    self.running = false
-                    self.ramMB = availMB()
+                    self.image = r.image; self.pngURL = r.pngURL; self.report = r.report
+                    self.status = "Done"; self.running = false; self.ramMB = availMB()
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
             } catch {
                 await MainActor.run {
-                    self.status = "ERR: \(error.localizedDescription)"
-                    self.running = false
-                    self.ramMB = availMB()
-                    UIApplication.shared.isIdleTimerDisabled = false
+                    self.status = "ERR: \(error.localizedDescription)"; self.running = false
+                    self.ramMB = availMB(); UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
         }
@@ -99,16 +125,18 @@ struct GenerateView: View {
                     HStack {
                         Text(String(format: "RAM %.0f MB | %@", vm.ramMB, vm.thermalText())).font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button { vm.checkAssets() } label: { Image(systemName: "arrow.clockwise").font(.caption) }
-                            .buttonStyle(.borderless)
+                        Button { vm.checkAssets() } label: { Image(systemName: "arrow.clockwise").font(.caption) }.buttonStyle(.borderless)
                     }
-                    HStack(spacing: 12) {
-                        if let s5 = vm.status512 {
-                            Text(s5.summary).font(.caption2).foregroundStyle(s5.ready ? .green : .orange)
+                    if let sm = vm.statusMF, sm.ready {
+                        Text("AnimaMF: ready (\(sm.chunkCount) chunks · \(vm.mfBuckets.count) buckets)").font(.caption2).foregroundStyle(.green)
+                    } else {
+                        HStack(spacing: 10) {
+                            if let s5 = vm.status512 { Text(s5.summary).font(.caption2).foregroundStyle(s5.ready ? .green : .orange) }
+                            Spacer()
+                            if let s10 = vm.status1024 { Text(s10.summary).font(.caption2).foregroundStyle(s10.ready ? .green : .orange) }
                         }
-                        Spacer()
-                        if let s10 = vm.status1024 {
-                            Text(s10.summary).font(.caption2).foregroundStyle(s10.ready ? .green : .orange)
+                        if let sm = vm.statusMF, !sm.summary.hasSuffix("empty") {
+                            Text(sm.summary).font(.caption2).foregroundStyle(.orange)
                         }
                     }
                     if let img = vm.image {
@@ -118,9 +146,7 @@ struct GenerateView: View {
                             Spacer()
                             Text(vm.report).font(.caption2).foregroundStyle(.secondary)
                         }
-                        if vm.status.hasPrefix("ERR") {
-                            Text(vm.status).font(.caption).foregroundStyle(.red)
-                        }
+                        if vm.status.hasPrefix("ERR") { Text(vm.status).font(.caption).foregroundStyle(.red) }
                     } else if !vm.status.isEmpty {
                         Text(vm.status).font(.caption).foregroundStyle(vm.status.hasPrefix("ERR") ? .red : .secondary)
                     }
@@ -130,14 +156,36 @@ struct GenerateView: View {
                     if vm.cfg > 1.001 { TextField("Negative prompt", text: $vm.negative, axis: .vertical).lineLimit(1...3) }
                 }
                 Section("Resolution & Sampler") {
-                    Picker("Resolution", selection: $vm.bucketSize) {
-                        Text("512×512").tag(512)
-                        Text("1024×1024").tag(1024)
+                    HStack {
+                        Text("\(vm.res.label) (\(vm.res.ratio) · s\(vm.res.s))").font(.subheadline.monospacedDigit())
+                        Spacer()
+                        Button { vm.stepRes(-1) } label: { Image(systemName: "chevron.left") }.buttonStyle(.bordered).controlSize(.mini).disabled(vm.compatibleRes.count < 2)
+                        Button { vm.swapRes() } label: { Image(systemName: "arrow.left.arrow.right") }.buttonStyle(.bordered).controlSize(.mini).disabled(!vm.compatibleRes.contains(ResSpec(w: vm.res.h, h: vm.res.w)))
+                        Button { vm.stepRes(1) } label: { Image(systemName: "chevron.right") }.buttonStyle(.bordered).controlSize(.mini).disabled(vm.compatibleRes.count < 2)
                     }
-                    .pickerStyle(.segmented)
-                    if let st = vm.selectedStatus, !st.ready {
-                        Text("Unzip \(st.bucket) p1 & p2 into Files → On My iPhone → NaKli → \(st.bucket)/ (shared text/VAE auto-linked from Anima512).")
-                            .font(.caption2).foregroundStyle(.orange)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(AnimaRes.presets) { pr in
+                                let ok = vm.compatibleRes.contains(pr)
+                                if vm.res == pr {
+                                    Button(pr.label) { vm.res = pr }.buttonStyle(.borderedProminent).controlSize(.mini).disabled(!ok)
+                                } else {
+                                    Button(pr.label) { vm.res = pr }.buttonStyle(.bordered).controlSize(.mini).disabled(!ok)
+                                }
+                            }
+                        }
+                    }
+                    let ws = vm.availWidths, hs = vm.availHeights
+                    if ws.count > 1 {
+                        let wb = Binding<Double>(get: { Double(ws.firstIndex(of: vm.res.w) ?? 0) }, set: { vm.pickWidth(ws[max(0, min(ws.count - 1, Int($0.rounded())))]) })
+                        HStack { Text("W: \(vm.res.w)").font(.caption.monospacedDigit()).frame(width: 58, alignment: .leading); Slider(value: wb, in: 0...Double(ws.count - 1), step: 1) }
+                    }
+                    if hs.count > 1 {
+                        let hb = Binding<Double>(get: { Double(hs.firstIndex(of: vm.res.h) ?? 0) }, set: { vm.pickHeight(hs[max(0, min(hs.count - 1, Int($0.rounded())))]) })
+                        HStack { Text("H: \(vm.res.h)").font(.caption.monospacedDigit()).frame(width: 58, alignment: .leading); Slider(value: hb, in: 0...Double(hs.count - 1), step: 1) }
+                    }
+                    if vm.compatibleRes.isEmpty {
+                        Text("Unzip anima-mf p1 & p2 into Files → On My iPhone → NaKli → AnimaMF/ (shared text/VAE auto-linked from Anima512).").font(.caption2).foregroundStyle(.orange)
                     }
                     HStack { Text("Steps: \(Int(vm.steps))"); Slider(value: $vm.steps, in: 1...20, step: 1) }
                     HStack { Text(String(format: "CFG: %.1f", vm.cfg)); Slider(value: $vm.cfg, in: 1.0...8.0, step: 0.5) }
@@ -150,9 +198,7 @@ struct GenerateView: View {
                 }
                 Section {
                     HStack {
-                        Button(vm.running ? vm.status : "Generate") { vm.generate() }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(vm.running || !vm.selectedReady)
+                        Button(vm.running ? vm.status : "Generate") { vm.generate() }.buttonStyle(.borderedProminent).disabled(vm.running || !vm.selectedReady)
                         if vm.running { Button("Cancel", role: .destructive) { vm.cancel() }.buttonStyle(.bordered) }
                     }
                 }

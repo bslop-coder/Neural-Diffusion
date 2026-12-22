@@ -29,10 +29,11 @@ final class AnimaPipeline {
         NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
     }
 
-    private func loadModel(stem: String, assets: [String: URL], cacheBucket: String, onStatus: (String) -> Void) throws -> MLModel {
+    private func loadModel(stem: String, assets: [String: URL], cacheBucket: String, functionName: String? = nil, onStatus: (String) -> Void) throws -> MLModel {
         let u = try AnimaAssets.compiledModel(stem: stem, assets: assets, cacheBucket: cacheBucket, onStatus: onStatus)
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
+        if let fn = functionName { cfg.functionName = fn }
         return try MLModel(contentsOf: u, configuration: cfg)
     }
 
@@ -161,8 +162,43 @@ final class AnimaPipeline {
         return (cOut, tOut, textSeqLen, adapterMasked)
     }
 
-    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, lh: Int, lw: Int) throws -> [Float] {
-        let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x_lat": xLat, "t_sin": tSin]))
+    private func patchifyToFP16(_ src: [Float], lh: Int, lw: Int) throws -> MLMultiArray {
+        let hp = lh / 2, wp = lw / 2, sq = hp * wp
+        let arr = try MLMultiArray(shape: [1, 68, 1, NSNumber(value: sq)], dataType: .float16)
+        let sC = arr.strides[1].intValue, sS = arr.strides[3].intValue
+        let p = arr.dataPointer.assumingMemoryBound(to: Float16.self)
+        for ch in 64..<68 { let b = ch * sC; for t in 0..<sq { p[b + t * sS] = 0 } }
+        for c in 0..<16 {
+            let cb = c * lh * lw
+            for m in 0..<2 { for n in 0..<2 {
+                let db = ((c * 2 + m) * 2 + n) * sC
+                for py in 0..<hp {
+                    let sr = cb + (py * 2 + m) * lw + n, tr = py * wp
+                    for px in 0..<wp { p[db + (tr + px) * sS] = Float16(src[sr + px * 2]) }
+                }
+            } }
+        }
+        return arr
+    }
+
+    private func unpatchifyToFloats(_ arr: MLMultiArray, lh: Int, lw: Int) -> [Float] {
+        let hp = lh / 2, wp = lw / 2
+        let sC = arr.strides[1].intValue, sS = arr.strides[3].intValue
+        let p = arr.dataPointer.assumingMemoryBound(to: Float16.self)
+        var out = [Float](repeating: 0, count: 16 * lh * lw)
+        for p1 in 0..<2 { for p2 in 0..<2 { for c in 0..<16 {
+            let sb = ((p1 * 2 + p2) * 16 + c) * sC, cb = c * lh * lw
+            for py in 0..<hp {
+                let tr = py * wp, dr = cb + (py * 2 + p1) * lw + p2
+                for px in 0..<wp { out[dr + px * 2] = Float(p[sb + (tr + px) * sS]) }
+            }
+        } } }
+        return out
+    }
+
+    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, lh: Int, lw: Int, isMF: Bool) throws -> [Float] {
+        let sKey = isMF ? "patches" : "x_lat"
+        let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: [sKey: xLat, "t_sin": tSin]))
         guard var h = sOut.featureValue(for: "x")?.multiArrayValue,
               let emb = sOut.featureValue(for: "emb")?.multiArrayValue,
               let lora = sOut.featureValue(for: "lora")?.multiArrayValue else { throw err("Bad stem outputs") }
@@ -172,8 +208,8 @@ final class AnimaPipeline {
             h = nh
         }
         let hOut = try head.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": h, "emb": emb, "lora": lora]))
-        guard let v = hOut.featureValue(for: "v_pred")?.multiArrayValue else { throw err("Bad head output") }
-        return copyFP16ToFloats(v, h: lh, w: lw)
+        guard let v = hOut.featureValue(for: isMF ? "patches" : "v_pred")?.multiArrayValue else { throw err("Bad head output") }
+        return isMF ? unpatchifyToFloats(v, lh: lh, lw: lw) : copyFP16ToFloats(v, h: lh, w: lw)
     }
 
     private func tileOffsets(total: Int, tile: Int, step: Int) -> [Int] {
@@ -275,10 +311,15 @@ final class AnimaPipeline {
     }
 
     func generate(_ req: GenRequest, isCancelled: () -> Bool, onStatus: (String) -> Void) throws -> GenResult {
-        let bucket = AnimaBucket.name(width: req.width, height: req.height)
-        let ditAssets = AnimaAssets.scan(bucket: bucket)
+        let seqLen = (req.width / 16) * (req.height / 16)
+        let mfAssets = AnimaAssets.scan(bucket: "AnimaMF")
+        let (mfChunks, mfCov) = AnimaAssets.discoverChunks(in: mfAssets)
+        let useMF = mfAssets["dit_stem"] != nil && mfAssets["dit_head"] != nil && AnimaAssets.mfBuckets(in: mfAssets).contains(seqLen) && (0..<28).allSatisfy { mfCov.contains($0) }
+        let bucket = useMF ? "AnimaMF" : AnimaBucket.name(width: req.width, height: req.height)
+        let mfFn: String? = useMF ? "s\(seqLen)" : nil
+        let ditAssets = useMF ? mfAssets : AnimaAssets.scan(bucket: bucket)
         let sharedAssets = bucket == "Anima512" ? ditAssets : AnimaAssets.scan(bucket: "Anima512")
-        let (chunks, cov) = AnimaAssets.discoverChunks(in: ditAssets)
+        let (chunks, cov) = useMF ? (mfChunks, mfCov) : AnimaAssets.discoverChunks(in: ditAssets)
         if let firstMiss = (0..<28).first(where: { !cov.contains($0) }) {
             throw err("Incomplete \(bucket): missing DiT block \(firstMiss) (\(cov.count)/28)")
         }
@@ -298,25 +339,25 @@ final class AnimaPipeline {
         let tD0 = CFAbsoluteTimeGetCurrent()
         try autoreleasepool {
             onStatus("Loading \(bucket) stem...")
-            let stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, onStatus: onStatus)
+            let stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
             var blks: [MLModel] = []
             blks.reserveCapacity(chunks.count)
             for (idx, nm) in chunks.enumerated() {
                 if isCancelled() { throw err("Cancelled") }
                 onStatus("Loading \(idx + 1)/\(chunks.count) (\(nm))...")
-                blks.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, onStatus: onStatus))
+                blks.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus))
             }
             onStatus("Loading \(bucket) head...")
-            let head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, onStatus: onStatus)
+            let head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
             for i in 0..<req.steps {
                 if isCancelled() { throw err("Cancelled") }
                 onStatus("Step \(i + 1)/\(req.steps)...")
-                let xLat = try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
+                let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                 let tSin = try AnimaMath.tSinVec(sigmas[i])
-                let vCond = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw)
+                let vCond = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw, isMF: useMF)
                 let vFin: [Float]
                 if useCFG {
-                    let vUnc = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw)
+                    let vUnc = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw, isMF: useMF)
                     vFin = zip(vUnc, vCond).map { $0 + req.cfg * ($1 - $0) }
                 } else { vFin = vCond }
                 let dt = sigmas[i + 1] - sigmas[i]
@@ -355,8 +396,9 @@ final class AnimaPipeline {
         }
         let ctxTag = cBad ? "NaN!" : String(format: "%.1f", cMax)
         let mTag = adapterMasked ? "m" : ""
-        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d | tok=%d%@/%d%@@%d%@ | ctx=%@ | lat=%.2f/%.1f",
-                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, sqrt(lVar), lMax)
+        let rTag = useMF ? "(\(mfFn!))" : ""
+        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | ctx=%@ | lat=%.2f/%.1f",
+                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, sqrt(lVar), lMax)
         return GenResult(image: img, pngURL: pngURL, report: report)
     }
 }
