@@ -297,13 +297,16 @@ final class AnimaPipeline {
         }
         let tD0 = CFAbsoluteTimeGetCurrent()
         try autoreleasepool {
-            onStatus("Loading \(bucket) DiT (\(chunks.count) chunks)...")
+            onStatus("Loading \(bucket) stem...")
             let stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, onStatus: onStatus)
             var blks: [MLModel] = []
             blks.reserveCapacity(chunks.count)
-            for nm in chunks {
+            for (idx, nm) in chunks.enumerated() {
+                if isCancelled() { throw err("Cancelled") }
+                onStatus("Loading \(idx + 1)/\(chunks.count) (\(nm))...")
                 blks.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, onStatus: onStatus))
             }
+            onStatus("Loading \(bucket) head...")
             let head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, onStatus: onStatus)
             for i in 0..<req.steps {
                 if isCancelled() { throw err("Cancelled") }

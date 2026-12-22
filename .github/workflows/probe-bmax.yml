@@ -1,0 +1,18 @@
+name: Probe DiT bmax
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0"
+          curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+          python3 Scripts/probe_bmax.py --t5-tok t5_tokenizer.json
