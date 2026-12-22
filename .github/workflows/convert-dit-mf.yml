@@ -1,0 +1,109 @@
+name: Convert Anima DiT MF
+
+on:
+  workflow_dispatch:
+    inputs:
+      specs:
+        description: "S:qt pairs"
+        default: "1024:256,2304:256,3072:128,4096:128"
+      k_res:
+        default: "16.0"
+      w8a16_blks:
+        default: "10,11,12,19,20,21,22,27"
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0"
+          curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+          mkdir -p build/anima_mf
+          python3 Scripts/convert_dit_mf.py --mode meta --specs "${{ inputs.specs || '1024:256,2304:256,3072:128,4096:128' }}" --k-res "${{ inputs.k_res || '16.0' }}" --w8a16-blks "${{ inputs.w8a16_blks || '10,11,12,19,20,21,22,27' }}" --t5-tok t5_tokenizer.json --out-dir build/anima_mf
+          cd build/anima_mf
+          zip -qry ../meta.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage
+          ls -lh ../meta.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: animamf-tmp-meta
+          path: build/meta.zip
+          retention-days: 1
+
+  chunks:
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { s: 0, e: 2 }
+          - { s: 2, e: 4 }
+          - { s: 4, e: 6 }
+          - { s: 6, e: 8 }
+          - { s: 8, e: 10 }
+          - { s: 10, e: 12 }
+          - { s: 12, e: 14 }
+          - { s: 14, e: 16 }
+          - { s: 16, e: 18 }
+          - { s: 18, e: 20 }
+          - { s: 20, e: 22 }
+          - { s: 22, e: 24 }
+          - { s: 24, e: 26 }
+          - { s: 26, e: 28 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: animamf-tmp-meta
+          path: build/meta_dl
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          mkdir -p build/anima_mf build/meta_in
+          unzip -q build/meta_dl/meta.zip -d build/meta_in
+          python3 Scripts/convert_dit_mf.py --mode chunks --meta-in build/meta_in/dit_meta.json --start ${{ matrix.s }} --end ${{ matrix.e }} --out-dir build/anima_mf
+          rm -rf ~/.cache/huggingface build/meta_dl build/meta_in
+          cd build/anima_mf
+          zip -qry ../c_${{ matrix.s }}.zip dit_b*.mlpackage
+          ls -lh ../c_${{ matrix.s }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: animamf-tmp-c${{ matrix.s }}
+          path: build/c_${{ matrix.s }}.zip
+          retention-days: 1
+
+  pack:
+    needs: [meta, chunks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: animamf-tmp-*
+          path: tmp_dl
+          merge-multiple: true
+      - run: |
+          mkdir -p build/anima_mf
+          for z in tmp_dl/*.zip; do unzip -q "$z" -d build/anima_mf && rm -f "$z"; done
+          cd build/anima_mf
+          zip -qry anima_mf_p1.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage dit_b0[0-9]_*.mlpackage dit_b1[0-3]_*.mlpackage
+          zip -qry anima_mf_p2.zip dit_b1[4-9]_*.mlpackage dit_b2[0-7]_*.mlpackage
+          ls -lh *.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-mf-p1
+          path: build/anima_mf/anima_mf_p1.zip
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-mf-p2
+          path: build/anima_mf/anima_mf_p2.zip
+          retention-days: 30
