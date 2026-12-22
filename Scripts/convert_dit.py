@@ -1,4 +1,4 @@
-import argparse, gc, json, math, os, time
+import argparse, gc, json, math, os, sys, time
 import coremltools as ct
 import coremltools.optimize as cto
 import numpy as np
@@ -48,11 +48,21 @@ def rope4d(x, cos, sin):
     x1, x2 = torch.chunk(x, 2, dim=2)
     return torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=2)
 
+class SQConv(nn.Module):
+    def __init__(self, conv, inv_s):
+        super().__init__()
+        self.register_buffer("inv_s", inv_s.float().view(1, -1, 1, 1))
+        self.conv = conv
+    def forward(self, x):
+        return self.conv(x * self.inv_s)
+
 class DiTStem(nn.Module):
-    def __init__(self, sd):
+    def __init__(self, sd, k_res=1.0):
         super().__init__()
         p = "model.diffusion_model"
         self.xproj = ld_conv(sd[f"{p}.x_embedder.proj.1.weight"])
+        if k_res != 1.0:
+            self.xproj.weight.data.div_(k_res)
         self.t1 = ld_conv(sd[f"{p}.t_embedder.1.linear_1.weight"])
         self.t2 = ld_conv(sd[f"{p}.t_embedder.1.linear_2.weight"])
         self.tn = RMSCh(sd[f"{p}.t_embedding_norm.weight"])
@@ -76,7 +86,7 @@ class DiTHead(nn.Module):
         return y.view(1, 2, 2, 16, self.hp, self.wp).permute(0, 3, 4, 1, 5, 2).reshape(1, 16, self.hp * 2, self.wp * 2)
 
 class DiTBlk(nn.Module):
-    def __init__(self, sd, i, qt):
+    def __init__(self, sd, i, qt, k_res=1.0, s1=None, s2=None):
         super().__init__()
         p = f"model.diffusion_model.blocks.{i}"
         self.qt = qt
@@ -85,6 +95,16 @@ class DiTBlk(nn.Module):
         self.sqn, self.skn = RMS4D(sd[f"{p}.self_attn.q_norm.weight"]), RMS4D(sd[f"{p}.self_attn.k_norm.weight"])
         self.cqn, self.ckn = RMS4D(sd[f"{p}.cross_attn.q_norm.weight"]), RMS4D(sd[f"{p}.cross_attn.k_norm.weight"])
         self.fc1, self.fc2 = ld_conv(sd[f"{p}.mlp.layer1.weight"]), ld_conv(sd[f"{p}.mlp.layer2.weight"])
+        if k_res != 1.0:
+            self.so.weight.data.div_(k_res)
+            self.co.weight.data.div_(k_res)
+            self.fc2.weight.data.div_(k_res)
+        if s1 is not None:
+            self.fc1.weight.data.mul_(s1.float().view(1, -1, 1, 1))
+            self.fc1 = SQConv(self.fc1, 1.0 / s1.float())
+        if s2 is not None:
+            self.fc2.weight.data.mul_(s2.float().view(1, -1, 1, 1))
+            self.fc2 = SQConv(self.fc2, 1.0 / s2.float())
         self.ms1, self.ms2 = ld_conv(sd[f"{p}.adaln_modulation_self_attn.1.weight"]), ld_conv(sd[f"{p}.adaln_modulation_self_attn.2.weight"])
         self.mc1, self.mc2 = ld_conv(sd[f"{p}.adaln_modulation_cross_attn.1.weight"]), ld_conv(sd[f"{p}.adaln_modulation_cross_attn.2.weight"])
         self.mm1, self.mm2 = ld_conv(sd[f"{p}.adaln_modulation_mlp.1.weight"]), ld_conv(sd[f"{p}.adaln_modulation_mlp.2.weight"])
@@ -123,9 +143,14 @@ class DiTBlk(nn.Module):
         return x + gt * h2
 
 class Chunk(nn.Module):
-    def __init__(self, sd, idxs, qt):
+    def __init__(self, sd, idxs, qt, k_res=1.0, sq_s1=None, sq_s2=None):
         super().__init__()
-        self.blks = nn.ModuleList([DiTBlk(sd, i, qt) for i in idxs])
+        self.blks = nn.ModuleList([
+            DiTBlk(sd, i, qt, k_res=k_res,
+                   s1=(sq_s1[i] if sq_s1 is not None else None),
+                   s2=(sq_s2[i] if sq_s2 is not None else None))
+            for i in idxs
+        ])
     def forward(self, x, emb, lora, ctx, cos, sin):
         for b in self.blks:
             x = b(x, emb, lora, ctx, cos, sin)
@@ -137,17 +162,213 @@ def t_sin_vec(tval):
     ang = float(tval) * torch.exp(exp)
     return torch.cat([torch.cos(ang), torch.sin(ang)], dim=0).view(1, D, 1, 1)
 
-def pscale(t):
+def pscale(t, q=0.99995):
     flat = t.detach().abs().float().reshape(-1)
-    q = torch.quantile(flat[::max(1, flat.numel() // 65536)], 0.9999).item()
-    return float(max(q, 0.013) / 127.0)
+    step = max(1, flat.numel() // 131072)
+    qv = torch.quantile(flat[::step], q).item()
+    return float(max(qv, 0.013) / 127.0)
 
-def export_chunk(sd, idxs, scales, out_dir, s, qt):
+def rope1d(T, dim, theta):
+    half = dim // 2
+    freqs = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32) * 2.0 / dim))
+    pos = torch.arange(T, dtype=torch.float32)
+    ang = torch.outer(freqs, pos).view(1, half, 1, T)
+    return torch.cos(ang), torch.sin(ang)
+
+def calibrate_real(sd, t5_tok_path, chp, cwp, k_res, sq_alpha):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import convert_text as ct_mod
+    from tokenizers import Tokenizer
+
+    prompts = [
+        "masterpiece, best quality, a cute anime girl with silver hair in a sunlit flower garden, detailed eyes, soft warm lighting",
+        "1girl, silver hair, red eyes, fantasy armor, castle ballroom, candlelight, dramatic shadows, vibrant colors, crisp lineart, highly detailed",
+    ]
+    T = 512
+    qtok = Tokenizer.from_file(hf_hub_download("Qwen/Qwen3-0.6B", "tokenizer.json"))
+    ttok = Tokenizer.from_file(t5_tok_path)
+    if not hasattr(qtok, "encode") and hasattr(qtok, "compile"):
+        qtok = qtok.compile()
+    if not hasattr(ttok, "encode") and hasattr(ttok, "compile"):
+        ttok = ttok.compile()
+
+    orig_qf = ct_mod.Qwen3Blk.forward
+    orig_af = ct_mod.AdapterAttn.forward
+    orig_da = DiTBlk._attn
+
+    def fast_q(self, x, c, s, mask):
+        TT = self.T
+        h = self.n1(x)
+        q4 = ct_mod.rope_half(self.qn(self.q(h).view(1, 16, 128, TT)), c, s)
+        k4 = ct_mod.rope_half(self.kn(self.k(h).view(1, 8, 128, TT)), c, s).repeat_interleave(2, dim=1)
+        v4 = self.v(h).view(1, 8, 128, TT).repeat_interleave(2, dim=1)
+        am = mask.view(1, 1, TT, TT).transpose(2, 3)
+        out = F.scaled_dot_product_attention(q4.transpose(2, 3), k4.transpose(2, 3), v4.transpose(2, 3), attn_mask=am)
+        x = x + self.o(out.transpose(2, 3).reshape(1, 2048, 1, TT))
+        h = self.n2(x)
+        return x + self.down(F.silu(self.gate(h)) * self.up(h))
+
+    def fast_a(self, x, ctx, c, s, k_mask):
+        TT = self.T
+        q4 = ct_mod.rope_half(self.qn(self.q(x).view(1, 16, 64, TT)), c, s)
+        k4 = ct_mod.rope_half(self.kn(self.k(ctx).view(1, 16, 64, TT)), c, s)
+        v4 = self.v(ctx).view(1, 16, 64, TT)
+        am = k_mask.view(1, 1, 1, TT)
+        out = F.scaled_dot_product_attention(q4.transpose(2, 3), k4.transpose(2, 3), v4.transpose(2, 3), attn_mask=am)
+        return self.o(out.transpose(2, 3).reshape(1, 1024, 1, TT))
+
+    def fast_d(self, q, k, v, qn, kn, cos, sin):
+        s_, tc_ = q.shape[3], k.shape[3]
+        q4 = qn(q.view(1, H, DH, s_))
+        k4 = kn(k.view(1, H, DH, tc_))
+        v4 = v.view(1, H, DH, tc_)
+        if cos is not None:
+            q4, k4 = rope4d(q4, cos, sin), rope4d(k4, cos, sin)
+        out = F.scaled_dot_product_attention(q4.transpose(2, 3), k4.transpose(2, 3), v4.transpose(2, 3))
+        return out.transpose(2, 3).reshape(1, H * DH, 1, s_)
+
+    ct_mod.Qwen3Blk.forward = fast_q
+    ct_mod.AdapterAttn.forward = fast_a
+    DiTBlk._attn = fast_d
+
+    try:
+        qsd = load_file(hf_hub_download("circlestone-labs/Anima", "split_files/text_encoders/qwen_3_06b_base.safetensors"), device="cpu")
+        qm = ct_mod.Qwen3Enc(qsd, 28, 1e-6, T).eval()
+        qemb = qsd["model.embed_tokens.weight"].float()
+        del qsd
+        qc, qs = rope1d(T, 128, 1_000_000.0)
+        q_list = []
+        with torch.no_grad():
+            for pr in prompts:
+                qids = qtok.encode(pr, add_special_tokens=False).ids[:T]
+                qlen = max(1, len(qids))
+                qids = qids + [151643] * (T - len(qids))
+                qx = qemb[torch.tensor(qids)].T.unsqueeze(0).unsqueeze(2)
+                mask = torch.full((1, T, 1, T), -10000.0)
+                for q in range(T):
+                    mask[0, :min(q + 1, qlen), 0, q] = 0.0
+                q_list.append((qm(qx, qc, qs, mask), qlen))
+        del qm, qemb; gc.collect()
+
+        am = ct_mod.LLMAdapterMod(sd, T, 6).eval()
+        temb = sd["model.diffusion_model.llm_adapter.embed.weight"].float()
+        tc, ts = rope1d(T, 64, 10_000.0)
+        ctxs = []
+        with torch.no_grad():
+            for pr, (qh, qlen) in zip(prompts, q_list):
+                tids = ttok.encode(pr).ids
+                if not tids or tids[-1] != 1:
+                    tids = tids[:T - 1] + [1]
+                tids = tids[:T]
+                tlen = max(1, len(tids))
+                tids = tids + [0] * (T - len(tids))
+                te = temb[torch.tensor(tids)].T.unsqueeze(0).unsqueeze(2)
+                sa_m = torch.zeros(1, T, 1, 1); sa_m[:, tlen:, :, :] = -10000.0
+                ca_m = torch.zeros(1, T, 1, 1); ca_m[:, qlen:, :, :] = -10000.0
+                tv = torch.zeros(1, 1, 1, T); tv[:, :, :, :tlen] = 1.0
+                ctxs.append(am(qh, te, tc, ts, sa_m, ca_m, tv))
+        del am, temb, q_list; gc.collect()
+
+        cs = chp * cwp
+        dh = (DH // 6) * 2
+        dt = DH - 2 * dh
+        sr = torch.arange(0, dh, 2, dtype=torch.float32)[:dh // 2] / dh
+        hf = 1.0 / ((10000.0 * (4.0 ** (dh / (dh - 2)))) ** sr)
+        seq = torch.arange(max(chp, cwp), dtype=torch.float32)
+        et = torch.zeros(chp, cwp, dt // 2)
+        eh = torch.outer(seq[:chp], hf)[:, None, :].expand(chp, cwp, -1)
+        ew = torch.outer(seq[:cwp], hf)[None, :, :].expand(chp, cwp, -1)
+        ang = torch.cat([et, eh, ew], dim=-1).reshape(cs, DH // 2).T.view(1, DH // 2, 1, cs)
+        cos, sin = torch.cos(ang), torch.sin(ang)
+
+        torch.set_num_threads(os.cpu_count() or 4)
+        stem = DiTStem(sd, k_res=k_res).eval()
+        head = DiTHead(sd, chp, cwp).eval()
+        blks = [DiTBlk(sd, i, 256, k_res=k_res).eval() for i in range(28)]
+
+        am_fc1 = [torch.zeros(D) for _ in range(28)]
+        am_fc2 = [torch.zeros(HID) for _ in range(28)]
+        scales = {}
+        res_max = 0.0
+        steps = 6
+        sigmas = [(3.0 * (steps - i) / steps) / (1.0 + 2.0 * (steps - i) / steps) for i in range(steps + 1)]
+        cap_steps = {0, 2, 4, 5}
+        with torch.no_grad():
+            for pi, ctx in enumerate(ctxs):
+                torch.manual_seed(42 + pi * 17)
+                lat = torch.randn(1, 16, chp * 2, cwp * 2)
+                for si in range(steps):
+                    t0 = time.time()
+                    x, emb, lora = stem(lat, t_sin_vec(sigmas[si]))
+                    want = si in cap_steps
+                    for bi, b in enumerate(blks):
+                        st = [] if want else None
+                        x = b(x, emb, lora, ctx, cos, sin, st)
+                        res_max = max(res_max, float(x.abs().max().item()))
+                        if want:
+                            xn, h1, a1, h2 = st[0]
+                            am_fc1[bi] = torch.maximum(am_fc1[bi], xn.abs().amax(dim=(0, 2, 3)))
+                            am_fc2[bi] = torch.maximum(am_fc2[bi], a1.abs().amax(dim=(0, 2, 3)))
+                            for nm, t in [("fc1_in", xn), ("fc1_out", h1), ("fc2_in", a1), ("fc2_out", h2)]:
+                                key = f"{bi}_{nm}"
+                                scales[key] = max(scales.get(key, 0.0), pscale(t))
+                    v = head(x, emb, lora)
+                    lat = lat + (sigmas[si + 1] - sigmas[si]) * v
+                    print(f"Calib p{pi} s{si+1}/{steps} sigma={sigmas[si]:.2f} res_max={res_max:.1f} ({time.time()-t0:.1f}s)", flush=True)
+
+        sq_s1, sq_s2 = None, None
+        if sq_alpha > 0.0:
+            sq_s1, sq_s2 = [], []
+            for bi, b in enumerate(blks):
+                w1c = b.fc1.weight.data.abs().amax(dim=(0, 2, 3)).clamp(min=1e-5)
+                w2c = b.fc2.weight.data.abs().amax(dim=(0, 2, 3)).clamp(min=1e-5)
+                s1 = (am_fc1[bi].clamp(min=1e-5).pow(sq_alpha) / w1c.pow(1.0 - sq_alpha)).clamp(0.05, 20.0)
+                s2 = (am_fc2[bi].clamp(min=1e-5).pow(sq_alpha) / w2c.pow(1.0 - sq_alpha)).clamp(0.05, 20.0)
+                sq_s1.append(s1)
+                sq_s2.append(s2)
+                scales[f"{bi}_fc1_in"] = 0.0
+                scales[f"{bi}_fc2_in"] = 0.0
+            # One fast pass (p0 step 0 and step 4) to get exact post-smoothing q=0.99995 input scales
+            torch.manual_seed(42)
+            lat = torch.randn(1, 16, chp * 2, cwp * 2)
+            with torch.no_grad():
+                for si in range(5):
+                    x, emb, lora = stem(lat, t_sin_vec(sigmas[si]))
+                    want = si in (0, 4)
+                    for bi, b in enumerate(blks):
+                        st = [] if want else None
+                        x = b(x, emb, lora, ctxs[0], cos, sin, st)
+                        if want:
+                            xn, _, a1, _ = st[0]
+                            scales[f"{bi}_fc1_in"] = max(scales[f"{bi}_fc1_in"], pscale(xn / sq_s1[bi].view(1, -1, 1, 1)))
+                            scales[f"{bi}_fc2_in"] = max(scales[f"{bi}_fc2_in"], pscale(a1 / sq_s2[bi].view(1, -1, 1, 1)))
+                    if si < 4:
+                        v = head(x, emb, lora)
+                        lat = lat + (sigmas[si + 1] - sigmas[si]) * v
+            print("SQ s1 med/max:", round(float(torch.cat(sq_s1).median()), 3), round(float(torch.cat(sq_s1).max()), 3),
+                  "s2 med/max:", round(float(torch.cat(sq_s2).median()), 3), round(float(torch.cat(sq_s2).max()), 3), flush=True)
+        print(f"Calib DONE k_res={k_res} sq_alpha={sq_alpha} MAX_RES={res_max:.1f} blk27_fc2_out={scales['27_fc2_out']*127.0:.1f}", flush=True)
+        del stem, head, blks, ctxs
+        gc.collect()
+        return scales, sq_s1, sq_s2
+    finally:
+        ct_mod.Qwen3Blk.forward = orig_qf
+        ct_mod.AdapterAttn.forward = orig_af
+        DiTBlk._attn = orig_da
+
+def export_chunk(sd, idxs, scales, out_dir, s, qt, k_res, sq_s1, sq_s2):
     t0 = time.time()
-    mod = Chunk(sd, idxs, qt).eval()
+    mod = Chunk(sd, idxs, qt, k_res=k_res, sq_s1=sq_s1, sq_s2=sq_s2).eval()
     with torch.no_grad():
         tr = torch.jit.trace(mod, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1), torch.randn(1, CTX, 1, TCTX), torch.ones(1, DH // 2, 1, s), torch.zeros(1, DH // 2, 1, s)))
-    ins = [ct.TensorType(name="x", shape=(1, D, 1, s), dtype=np.float16), ct.TensorType(name="emb", shape=(1, D, 1, 1), dtype=np.float16), ct.TensorType(name="lora", shape=(1, 3 * D, 1, 1), dtype=np.float16), ct.TensorType(name="ctx", shape=(1, CTX, 1, TCTX), dtype=np.float16), ct.TensorType(name="cos", shape=(1, DH // 2, 1, s), dtype=np.float16), ct.TensorType(name="sin", shape=(1, DH // 2, 1, s), dtype=np.float16)]
+    ins = [
+        ct.TensorType(name="x", shape=(1, D, 1, s), dtype=np.float16),
+        ct.TensorType(name="emb", shape=(1, D, 1, 1), dtype=np.float16),
+        ct.TensorType(name="lora", shape=(1, 3 * D, 1, 1), dtype=np.float16),
+        ct.TensorType(name="ctx", shape=(1, CTX, 1, TCTX), dtype=np.float16),
+        ct.TensorType(name="cos", shape=(1, DH // 2, 1, s), dtype=np.float16),
+        ct.TensorType(name="sin", shape=(1, DH // 2, 1, s), dtype=np.float16),
+    ]
     prog = ct.convert(tr, inputs=ins, outputs=[ct.TensorType(name="y", dtype=np.float16)], convert_to="milinternal", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16)
     blk = prog.functions["main"]
     cops = [op for op in blk.operations if op.op_type == "conv" and max(op.inputs["weight"].val.shape[:2]) >= HID]
@@ -185,8 +406,12 @@ if __name__ == "__main__":
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--calib-h", type=int, default=512)
     ap.add_argument("--calib-w", type=int, default=512)
+    ap.add_argument("--k-res", type=float, default=16.0)
+    ap.add_argument("--sq-alpha", type=float, default=0.65)
+    ap.add_argument("--t5-tok", default="")
     ap.add_argument("--mode", choices=("all", "meta", "chunks"), default="all")
     ap.add_argument("--meta-in", default="")
+    ap.add_argument("--sq-in", default="")
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--end", type=int, default=28)
     args = ap.parse_args()
@@ -195,50 +420,36 @@ if __name__ == "__main__":
     s = hp * wp
     sd = load_file(hf_hub_download("circlestone-labs/Anima", "split_files/diffusion_models/anima-turbo-v1.1.safetensors"), device="cpu")
     if args.mode in ("all", "meta"):
-        stem = DiTStem(sd).eval()
-        head = DiTHead(sd, hp, wp).eval()
-        torch.manual_seed(0)
-        samples = []
-        with torch.no_grad():
-            chp, cwp = args.calib_h // 16, args.calib_w // 16
-            cs = chp * cwp
-            for tv in (0.92, 0.55, 0.18):
-                xs, es, ls = stem(torch.randn(1, 16, args.calib_h // 8, args.calib_w // 8), t_sin_vec(tv))
-                samples.append([xs, es, ls, torch.randn(1, CTX, 1, TCTX)])
-            dh = (DH // 6) * 2
-            dt = DH - 2 * dh
-            sr = torch.arange(0, dh, 2, dtype=torch.float32)[:dh // 2] / dh
-            hf = 1.0 / ((10000.0 * (4.0 ** (dh / (dh - 2)))) ** sr)
-            seq = torch.arange(max(chp, cwp), dtype=torch.float32)
-            et = torch.zeros(chp, cwp, dt // 2)
-            eh = torch.outer(seq[:chp], hf)[:, None, :].expand(chp, cwp, -1)
-            ew = torch.outer(seq[:cwp], hf)[None, :, :].expand(chp, cwp, -1)
-            ang = torch.cat([et, eh, ew], dim=-1).reshape(cs, DH // 2).T.view(1, DH // 2, 1, cs)
-            cos, sin = torch.cos(ang), torch.sin(ang)
-            scales = {}
-            for i in range(28):
-                blk = DiTBlk(sd, i, args.qt).eval()
-                st = []
-                for sp in samples:
-                    sp[0] = blk(sp[0], sp[1], sp[2], sp[3], cos, sin, st)
-                for idx, nm in [(0, "fc1_in"), (1, "fc1_out"), (2, "fc2_in"), (3, "fc2_out")]:
-                    scales[f"{i}_{nm}"] = max(pscale(x[idx]) for x in st)
-                del blk, st
+        assert args.t5_tok, "--t5-tok required for real calibration"
+        scales, sq_s1, sq_s2 = calibrate_real(sd, args.t5_tok, args.calib_h // 16, args.calib_w // 16, args.k_res, args.sq_alpha)
         vals = list(scales.values())
         print("Calib scales min/med/max:", round(min(vals), 5), round(float(np.median(vals)), 5), round(max(vals), 5), flush=True)
-        json.dump({"h": args.h, "w": args.w, "s": s, "chunk": args.chunk, "qt": args.qt, "scales": scales}, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
+        json.dump({"h": args.h, "w": args.w, "s": s, "chunk": args.chunk, "qt": args.qt, "k_res": args.k_res, "sq_alpha": args.sq_alpha, "scales": scales}, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
+        if sq_s1 is not None:
+            torch.save({"s1": sq_s1, "s2": sq_s2}, os.path.join(args.out_dir, "dit_sq.pt"))
+        stem = DiTStem(sd, k_res=args.k_res).eval()
+        head = DiTHead(sd, hp, wp).eval()
         with torch.no_grad():
             str_ = torch.jit.trace(stem, (torch.randn(1, 16, args.h // 8, args.w // 8), torch.randn(1, D, 1, 1)))
             htr = torch.jit.trace(head, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1)))
             ct.convert(str_, inputs=[ct.TensorType(name="x_lat", shape=(1, 16, args.h // 8, args.w // 8), dtype=np.float16), ct.TensorType(name="t_sin", shape=(1, D, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="x", dtype=np.float16), ct.TensorType(name="emb", dtype=np.float16), ct.TensorType(name="lora", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "dit_stem.mlpackage"))
             ct.convert(htr, inputs=[ct.TensorType(name="x", shape=(1, D, 1, s), dtype=np.float16), ct.TensorType(name="emb", shape=(1, D, 1, 1), dtype=np.float16), ct.TensorType(name="lora", shape=(1, 3 * D, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="v_pred", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "dit_head.mlpackage"))
-        del stem, head, str_, htr, samples
+        del stem, head, str_, htr
         gc.collect()
+        k_res, sq_alpha = args.k_res, args.sq_alpha
     else:
         assert args.meta_in, "--meta-in required for --mode chunks"
-        scales = json.load(open(args.meta_in))["scales"]
+        meta = json.load(open(args.meta_in))
+        scales = meta["scales"]
+        k_res = float(meta.get("k_res", 1.0))
+        sq_alpha = float(meta.get("sq_alpha", 0.0))
+        sq_s1, sq_s2 = None, None
+        if sq_alpha > 0.0:
+            assert args.sq_in, "--sq-in required when sq_alpha > 0"
+            sqd = torch.load(args.sq_in, map_location="cpu", weights_only=True)
+            sq_s1, sq_s2 = sqd["s1"], sqd["s2"]
     if args.mode in ("all", "chunks"):
         end_b = min(28, args.end)
         for start in range(args.start, end_b, args.chunk):
-            export_chunk(sd, list(range(start, min(end_b, start + args.chunk))), scales, args.out_dir, s, args.qt)
+            export_chunk(sd, list(range(start, min(end_b, start + args.chunk))), scales, args.out_dir, s, args.qt, k_res, sq_s1, sq_s2)
     print("Exported:", sorted(os.listdir(args.out_dir)), flush=True)
