@@ -3,10 +3,14 @@ name: Convert Anima DiT 512
 on:
   workflow_dispatch:
     inputs:
+      w8a16_blks:
+        description: "Comma-separated blocks kept in W8A16"
+        required: false
+        default: "27"
       sq_alpha:
         description: "SmoothQuant alpha (0.0 or 0.65)"
         required: false
-        default: "0.65"
+        default: "0.0"
       k_res:
         description: "Residual scale divisor (16.0 keeps peak <17k)"
         required: false
@@ -25,7 +29,7 @@ jobs:
           pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0"
           curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
           mkdir -p build/dit_512
-          python3 Scripts/convert_dit.py --h 512 --w 512 --chunk 4 --qt 256 --calib-h 512 --calib-w 512 --k-res "${{ inputs.k_res || '16.0' }}" --sq-alpha "${{ inputs.sq_alpha || '0.65' }}" --t5-tok t5_tokenizer.json --mode meta --out-dir build/dit_512
+          python3 Scripts/convert_dit.py --h 512 --w 512 --chunk 4 --qt 256 --calib-h 512 --calib-w 512 --k-res "${{ inputs.k_res || '16.0' }}" --sq-alpha "${{ inputs.sq_alpha || '0.0' }}" --w8a16-blks "${{ inputs.w8a16_blks || '27' }}" --t5-tok t5_tokenizer.json --mode meta --out-dir build/dit_512
           cd build/dit_512
           zip -qry ../meta.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage dit_sq.pt 2>/dev/null || zip -qry ../meta.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage
           ls -lh ../meta.zip

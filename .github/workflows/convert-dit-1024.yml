@@ -3,10 +3,14 @@ name: Convert Anima DiT 1024
 on:
   workflow_dispatch:
     inputs:
+      w8a16_blks:
+        description: "Comma-separated blocks kept in W8A16"
+        required: false
+        default: "27"
       sq_alpha:
         description: "SmoothQuant alpha (0.0 or 0.65)"
         required: false
-        default: "0.65"
+        default: "0.0"
       k_res:
         description: "Residual scale divisor (16.0 keeps peak <17k)"
         required: false
@@ -25,7 +29,7 @@ jobs:
           pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0"
           curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
           mkdir -p build/dit_1024
-          python3 Scripts/convert_dit.py --h 1024 --w 1024 --chunk 2 --qt 128 --calib-h 512 --calib-w 512 --k-res "${{ inputs.k_res || '16.0' }}" --sq-alpha "${{ inputs.sq_alpha || '0.65' }}" --t5-tok t5_tokenizer.json --mode meta --out-dir build/dit_1024
+          python3 Scripts/convert_dit.py --h 1024 --w 1024 --chunk 1 --qt 128 --calib-h 512 --calib-w 512 --k-res "${{ inputs.k_res || '16.0' }}" --sq-alpha "${{ inputs.sq_alpha || '0.0' }}" --w8a16-blks "${{ inputs.w8a16_blks || '27' }}" --t5-tok t5_tokenizer.json --mode meta --out-dir build/dit_1024
           cd build/dit_1024
           zip -qry ../meta.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage dit_sq.pt 2>/dev/null || zip -qry ../meta.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage
           ls -lh ../meta.zip
@@ -65,7 +69,7 @@ jobs:
           unzip -q build/meta_dl/meta.zip -d build/meta_in
           SQ_ARG=""
           if [ -f build/meta_in/dit_sq.pt ]; then SQ_ARG="--sq-in build/meta_in/dit_sq.pt"; fi
-          python3 Scripts/convert_dit.py --h 1024 --w 1024 --chunk 2 --qt 128 --mode chunks --meta-in build/meta_in/dit_meta.json $SQ_ARG --start ${{ matrix.s }} --end ${{ matrix.e }} --out-dir build/dit_1024
+          python3 Scripts/convert_dit.py --h 1024 --w 1024 --chunk 1 --qt 128 --mode chunks --meta-in build/meta_in/dit_meta.json $SQ_ARG --start ${{ matrix.s }} --end ${{ matrix.e }} --out-dir build/dit_1024
           rm -rf ~/.cache/huggingface build/meta_dl build/meta_in
           cd build/dit_1024
           zip -qry ../c_${{ matrix.s }}.zip dit_b*.mlpackage
@@ -92,8 +96,8 @@ jobs:
           rm -rf tmp_dl build/dit_1024/dit_sq.pt
           cd build/dit_1024
           ls -la
-          zip -qry anima_dit_1024_p1.zip dit_meta.json dit_stem.mlpackage dit_b00_01.mlpackage dit_b02_03.mlpackage dit_b04_05.mlpackage dit_b06_07.mlpackage dit_b08_09.mlpackage dit_b10_11.mlpackage dit_b12_13.mlpackage
-          zip -qry anima_dit_1024_p2.zip dit_b14_15.mlpackage dit_b16_17.mlpackage dit_b18_19.mlpackage dit_b20_21.mlpackage dit_b22_23.mlpackage dit_b24_25.mlpackage dit_b26_27.mlpackage dit_head.mlpackage
+          zip -qry anima_dit_1024_p1.zip dit_meta.json dit_stem.mlpackage dit_b0[0-9]_*.mlpackage dit_b1[0-3]_*.mlpackage
+          zip -qry anima_dit_1024_p2.zip dit_b1[4-9]_*.mlpackage dit_b2[0-7]_*.mlpackage dit_head.mlpackage
           ls -lh *.zip
       - uses: actions/upload-artifact@v4
         with:

@@ -101,7 +101,9 @@ class DiTBlk(nn.Module):
             self.fc2.weight.data.div_(k_res)
         if s1 is not None:
             self.fc1.weight.data.mul_(s1.float().view(1, -1, 1, 1))
-            self.fc1 = SQConv(self.fc1, 1.0 / s1.float())
+            self.register_buffer("inv_s1", (1.0 / s1.float()).view(1, -1, 1, 1))
+        else:
+            self.inv_s1 = None
         if s2 is not None:
             self.fc2.weight.data.mul_(s2.float().view(1, -1, 1, 1))
             self.fc2 = SQConv(self.fc2, 1.0 / s2.float())
@@ -110,8 +112,10 @@ class DiTBlk(nn.Module):
         self.mm1, self.mm2 = ld_conv(sd[f"{p}.adaln_modulation_mlp.1.weight"]), ld_conv(sd[f"{p}.adaln_modulation_mlp.2.weight"])
         self.scale = 1.0 / math.sqrt(DH)
 
-    def _mod(self, m1, m2, emb, lora, x):
+    def _mod(self, m1, m2, emb, lora, x, inv_s=None):
         sh, sc, gt = (m2(m1(F.silu(emb))) + lora).chunk(3, dim=1)
+        if inv_s is not None:
+            return safe_ln_ch(x) * ((1.0 + sc) * inv_s) + sh * inv_s, gt
         return safe_ln_ch(x) * (1.0 + sc) + sh, gt
 
     def _attn(self, q, k, v, qn, kn, cos, sin):
@@ -134,7 +138,7 @@ class DiTBlk(nn.Module):
         x = x + gt * self.so(self._attn(self.sq(xn), self.sk(xn), self.sv(xn), self.sqn, self.skn, cos, sin))
         xn, gt = self._mod(self.mc1, self.mc2, emb, lora, x)
         x = x + gt * self.co(self._attn(self.cq(xn), self.ck(ctx), self.cv(ctx), self.cqn, self.ckn, None, None))
-        xn, gt = self._mod(self.mm1, self.mm2, emb, lora, x)
+        xn, gt = self._mod(self.mm1, self.mm2, emb, lora, x, self.inv_s1)
         h1 = self.fc1(xn)
         a1 = F.gelu(h1)
         h2 = self.fc2(a1)
@@ -143,12 +147,13 @@ class DiTBlk(nn.Module):
         return x + gt * h2
 
 class Chunk(nn.Module):
-    def __init__(self, sd, idxs, qt, k_res=1.0, sq_s1=None, sq_s2=None):
+    def __init__(self, sd, idxs, qt, k_res=1.0, sq_s1=None, sq_s2=None, w8a16_blks=()):
         super().__init__()
+        sk = set(w8a16_blks)
         self.blks = nn.ModuleList([
             DiTBlk(sd, i, qt, k_res=k_res,
-                   s1=(sq_s1[i] if sq_s1 is not None else None),
-                   s2=(sq_s2[i] if sq_s2 is not None else None))
+                   s1=(sq_s1[i] if (sq_s1 is not None and i not in sk) else None),
+                   s2=(sq_s2[i] if (sq_s2 is not None and i not in sk) else None))
             for i in idxs
         ])
     def forward(self, x, emb, lora, ctx, cos, sin):
@@ -163,10 +168,11 @@ def t_sin_vec(tval):
     return torch.cat([torch.cos(ang), torch.sin(ang)], dim=0).view(1, D, 1, 1)
 
 def pscale(t, q=0.99995):
-    flat = t.detach().abs().float().reshape(-1)
-    step = max(1, flat.numel() // 131072)
-    qv = torch.quantile(flat[::step], q).item()
-    return float(max(qv, 0.013) / 127.0)
+    flat = t.detach().float().abs().reshape(-1).contiguous().numpy()
+    k = max(1, int(round(flat.size * (1.0 - q))))
+    idx = flat.size - k
+    qv = float(np.partition(flat, idx)[idx])
+    return float(max(qv / 127.0, 1e-4))
 
 def rope1d(T, dim, theta):
     half = dim // 2
@@ -290,6 +296,7 @@ def calibrate_real(sd, t5_tok_path, chp, cwp, k_res, sq_alpha):
         am_fc2 = [torch.zeros(HID) for _ in range(28)]
         scales = {}
         res_max = 0.0
+        bmax = [0.0] * 28
         steps = 6
         sigmas = [(3.0 * (steps - i) / steps) / (1.0 + 2.0 * (steps - i) / steps) for i in range(steps + 1)]
         cap_steps = {0, 2, 4, 5}
@@ -304,7 +311,9 @@ def calibrate_real(sd, t5_tok_path, chp, cwp, k_res, sq_alpha):
                     for bi, b in enumerate(blks):
                         st = [] if want else None
                         x = b(x, emb, lora, ctx, cos, sin, st)
-                        res_max = max(res_max, float(x.abs().max().item()))
+                        xm = float(x.abs().max().item())
+                        bmax[bi] = max(bmax[bi], xm)
+                        res_max = max(res_max, xm)
                         if want:
                             xn, h1, a1, h2 = st[0]
                             am_fc1[bi] = torch.maximum(am_fc1[bi], xn.abs().amax(dim=(0, 2, 3)))
@@ -321,32 +330,34 @@ def calibrate_real(sd, t5_tok_path, chp, cwp, k_res, sq_alpha):
             sq_s1, sq_s2 = [], []
             for bi, b in enumerate(blks):
                 w1c = b.fc1.weight.data.abs().amax(dim=(0, 2, 3)).clamp(min=1e-5)
-                w2c = b.fc2.weight.data.abs().amax(dim=(0, 2, 3)).clamp(min=1e-5)
+                w2c = (b.fc2.weight.data.abs().amax(dim=(0, 2, 3)) * k_res).clamp(min=1e-5)
                 s1 = (am_fc1[bi].clamp(min=1e-5).pow(sq_alpha) / w1c.pow(1.0 - sq_alpha)).clamp(0.05, 20.0)
                 s2 = (am_fc2[bi].clamp(min=1e-5).pow(sq_alpha) / w2c.pow(1.0 - sq_alpha)).clamp(0.05, 20.0)
                 sq_s1.append(s1)
                 sq_s2.append(s2)
                 scales[f"{bi}_fc1_in"] = 0.0
                 scales[f"{bi}_fc2_in"] = 0.0
-            # One fast pass (p0 step 0 and step 4) to get exact post-smoothing q=0.99995 input scales
-            torch.manual_seed(42)
-            lat = torch.randn(1, 16, chp * 2, cwp * 2)
             with torch.no_grad():
-                for si in range(5):
-                    x, emb, lora = stem(lat, t_sin_vec(sigmas[si]))
-                    want = si in (0, 4)
-                    for bi, b in enumerate(blks):
-                        st = [] if want else None
-                        x = b(x, emb, lora, ctxs[0], cos, sin, st)
-                        if want:
-                            xn, _, a1, _ = st[0]
-                            scales[f"{bi}_fc1_in"] = max(scales[f"{bi}_fc1_in"], pscale(xn / sq_s1[bi].view(1, -1, 1, 1)))
-                            scales[f"{bi}_fc2_in"] = max(scales[f"{bi}_fc2_in"], pscale(a1 / sq_s2[bi].view(1, -1, 1, 1)))
-                    if si < 4:
-                        v = head(x, emb, lora)
-                        lat = lat + (sigmas[si + 1] - sigmas[si]) * v
+                for pi, ctx in enumerate(ctxs):
+                    torch.manual_seed(42 + pi * 17)
+                    lat = torch.randn(1, 16, chp * 2, cwp * 2)
+                    for si in range(steps):
+                        x, emb, lora = stem(lat, t_sin_vec(sigmas[si]))
+                        want = si in cap_steps
+                        for bi, b in enumerate(blks):
+                            st = [] if want else None
+                            x = b(x, emb, lora, ctx, cos, sin, st)
+                            if want:
+                                xn, _, a1, _ = st[0]
+                                scales[f"{bi}_fc1_in"] = max(scales[f"{bi}_fc1_in"], pscale(xn / sq_s1[bi].view(1, -1, 1, 1)))
+                                scales[f"{bi}_fc2_in"] = max(scales[f"{bi}_fc2_in"], pscale(a1 / sq_s2[bi].view(1, -1, 1, 1)))
+                        if si < steps - 1:
+                            v = head(x, emb, lora)
+                            lat = lat + (sigmas[si + 1] - sigmas[si]) * v
             print("SQ s1 med/max:", round(float(torch.cat(sq_s1).median()), 3), round(float(torch.cat(sq_s1).max()), 3),
                   "s2 med/max:", round(float(torch.cat(sq_s2).median()), 3), round(float(torch.cat(sq_s2).max()), 3), flush=True)
+        tail = {i: (round(bmax[i], 1), round(scales[f"{i}_fc2_out"] * 127.0, 1)) for i in range(24, 28)}
+        print("Tail res_max/fc2_out:", tail, flush=True)
         print(f"Calib DONE k_res={k_res} sq_alpha={sq_alpha} MAX_RES={res_max:.1f} blk27_fc2_out={scales['27_fc2_out']*127.0:.1f}", flush=True)
         del stem, head, blks, ctxs
         gc.collect()
@@ -356,9 +367,10 @@ def calibrate_real(sd, t5_tok_path, chp, cwp, k_res, sq_alpha):
         ct_mod.AdapterAttn.forward = orig_af
         DiTBlk._attn = orig_da
 
-def export_chunk(sd, idxs, scales, out_dir, s, qt, k_res, sq_s1, sq_s2):
+def export_chunk(sd, idxs, scales, out_dir, s, qt, k_res, sq_s1, sq_s2, w8a16_blks=()):
     t0 = time.time()
-    mod = Chunk(sd, idxs, qt, k_res=k_res, sq_s1=sq_s1, sq_s2=sq_s2).eval()
+    sk = set(w8a16_blks)
+    mod = Chunk(sd, idxs, qt, k_res=k_res, sq_s1=sq_s1, sq_s2=sq_s2, w8a16_blks=sk).eval()
     with torch.no_grad():
         tr = torch.jit.trace(mod, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1), torch.randn(1, CTX, 1, TCTX), torch.ones(1, DH // 2, 1, s), torch.zeros(1, DH // 2, 1, s)))
     ins = [
@@ -376,6 +388,8 @@ def export_chunk(sd, idxs, scales, out_dir, s, qt, k_res, sq_s1, sq_s2):
     with blk:
         for k, op in enumerate(cops):
             bidx = idxs[k // 2]
+            if bidx in sk:
+                continue
             kind = "fc1" if (k % 2 == 0) else "fc2"
             sin_v, sout_v = scales[f"{bidx}_{kind}_in"], scales[f"{bidx}_{kind}_out"]
             sc = [ScopeInfo(source=a, data=b) for a, b in op.scopes.items() if a != ScopeSource.COREMLTOOLS_GRAPH_PASS]
@@ -407,7 +421,8 @@ if __name__ == "__main__":
     ap.add_argument("--calib-h", type=int, default=512)
     ap.add_argument("--calib-w", type=int, default=512)
     ap.add_argument("--k-res", type=float, default=16.0)
-    ap.add_argument("--sq-alpha", type=float, default=0.65)
+    ap.add_argument("--sq-alpha", type=float, default=0.0)
+    ap.add_argument("--w8a16-blks", default="27")
     ap.add_argument("--t5-tok", default="")
     ap.add_argument("--mode", choices=("all", "meta", "chunks"), default="all")
     ap.add_argument("--meta-in", default="")
@@ -424,7 +439,8 @@ if __name__ == "__main__":
         scales, sq_s1, sq_s2 = calibrate_real(sd, args.t5_tok, args.calib_h // 16, args.calib_w // 16, args.k_res, args.sq_alpha)
         vals = list(scales.values())
         print("Calib scales min/med/max:", round(min(vals), 5), round(float(np.median(vals)), 5), round(max(vals), 5), flush=True)
-        json.dump({"h": args.h, "w": args.w, "s": s, "chunk": args.chunk, "qt": args.qt, "k_res": args.k_res, "sq_alpha": args.sq_alpha, "scales": scales}, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
+        w8a16_blks = sorted({int(x) for x in args.w8a16_blks.split(",") if x.strip()})
+        json.dump({"h": args.h, "w": args.w, "s": s, "chunk": args.chunk, "qt": args.qt, "k_res": args.k_res, "sq_alpha": args.sq_alpha, "w8a16_blks": w8a16_blks, "scales": scales}, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
         if sq_s1 is not None:
             torch.save({"s1": sq_s1, "s2": sq_s2}, os.path.join(args.out_dir, "dit_sq.pt"))
         stem = DiTStem(sd, k_res=args.k_res).eval()
@@ -443,6 +459,7 @@ if __name__ == "__main__":
         scales = meta["scales"]
         k_res = float(meta.get("k_res", 1.0))
         sq_alpha = float(meta.get("sq_alpha", 0.0))
+        w8a16_blks = [int(x) for x in meta.get("w8a16_blks", [])]
         sq_s1, sq_s2 = None, None
         if sq_alpha > 0.0:
             assert args.sq_in, "--sq-in required when sq_alpha > 0"
@@ -451,5 +468,5 @@ if __name__ == "__main__":
     if args.mode in ("all", "chunks"):
         end_b = min(28, args.end)
         for start in range(args.start, end_b, args.chunk):
-            export_chunk(sd, list(range(start, min(end_b, start + args.chunk))), scales, args.out_dir, s, args.qt, k_res, sq_s1, sq_s2)
+            export_chunk(sd, list(range(start, min(end_b, start + args.chunk))), scales, args.out_dir, s, args.qt, k_res, sq_s1, sq_s2, w8a16_blks)
     print("Exported:", sorted(os.listdir(args.out_dir)), flush=True)
