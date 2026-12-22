@@ -1,4 +1,4 @@
-import argparse, math, os, sys, time
+import argparse, gc, math, os, sys, time
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -97,24 +97,27 @@ def build_blks(sd, scales=None):
             b.fc2 = FQConv(b.fc2, scales[f"{i}_fc2_in"], scales[f"{i}_fc2_out"])
     return blks
 
-def run_denoise(stem, blks, head, lat0, ctx, cos3, sin3, sigmas, tag, capture_steps=()):
+def run_denoise(stem, blks, head, lat0, ctx, cos3, sin3, sigmas, tag, capture_steps=(), scale_acc=None):
     lat = lat0.clone()
-    cap = []
     vs = []
     for i in range(len(sigmas) - 1):
         t0 = time.time()
         x, emb, lora = stem(lat, cd.t_sin_vec(sigmas[i]))
-        want_cap = i in capture_steps
-        for b in blks:
+        want_cap = (scale_acc is not None) and (i in capture_steps)
+        for bi, b in enumerate(blks):
             st = [] if want_cap else None
             x = b(x, emb, lora, ctx, cos3, sin3, st)
             if want_cap:
-                cap.append(st[0])
+                tup = st[0]
+                for idx, nm in [(0, "fc1_in"), (1, "fc1_out"), (2, "fc2_in"), (3, "fc2_out")]:
+                    k = f"{bi}_{nm}"
+                    scale_acc[k] = max(scale_acc.get(k, 0.0), cd.pscale(tup[idx]))
+                del st, tup
         v = head(x, emb, lora)
         vs.append(v.clone())
         lat = lat + (sigmas[i + 1] - sigmas[i]) * v
         print(f"[{tag}] step {i+1}/{len(sigmas)-1} sigma={sigmas[i]:.3f} v={v.std():.3f}/{v.abs().max():.2f} lat={lat.std():.3f}/{lat.abs().max():.2f} ({time.time()-t0:.1f}s)", flush=True)
-    return lat, vs, cap
+    return lat, vs
 
 def save_png(dec, lat, path):
     rgb = dec(lat)
@@ -137,6 +140,8 @@ if __name__ == "__main__":
     T = 512
     qtok = Tokenizer.from_file(hf_hub_download("Qwen/Qwen3-0.6B", "tokenizer.json"))
     ttok = Tokenizer.from_file(args.t5_tok)
+    if hasattr(qtok, "compile"): qtok = qtok.compile()
+    if hasattr(ttok, "compile"): ttok = ttok.compile()
     qids = qtok.encode(args.prompt, add_special_tokens=False).ids[:T]
     qlen = max(1, len(qids))
     qids = qids + [151643] * (T - len(qids))
@@ -194,29 +199,23 @@ if __name__ == "__main__":
         torch.manual_seed(42)
         lat0 = torch.randn(1, 16, 64, 64)
 
-        # 1. FP32 ref (capture steps 0, 3, 6 for real-trajectory calib)
+        # 1. FP32 ref (stream real-trajectory calib scales on steps 0, 3, 6)
         blks_ref = build_blks(dsd, None)
-        lat_ref, vs_ref, cap = run_denoise(stem, blks_ref, head, lat0, ctx, cos3, sin3, sigmas, "ref_fp32", capture_steps=(0, 3, 6))
-        del blks_ref
-
         real_scales = {}
-        # cap has 3 * 28 entries ordered [s0_b0..s0_b27, s3_b0..s3_b27, s6_b0..s6_b27]
-        for i in range(28):
-            xs = [cap[k * 28 + i] for k in range(3)]
-            for idx, nm in [(0, "fc1_in"), (1, "fc1_out"), (2, "fc2_in"), (3, "fc2_out")]:
-                real_scales[f"{i}_{nm}"] = max(cd.pscale(x[idx]) for x in xs)
+        lat_ref, vs_ref = run_denoise(stem, blks_ref, head, lat0, ctx, cos3, sin3, sigmas, "ref_fp32", capture_steps=(0, 3, 6), scale_acc=real_scales)
+        del blks_ref; gc.collect()
         print("Scale ratios (real/randn) med:", round(float(np.median([real_scales[k] / randn_scales[k] for k in real_scales])), 3),
               "max:", round(float(max(real_scales[k] / randn_scales[k] for k in real_scales)), 3), flush=True)
 
         # 2. Current a5 (randn calib)
         blks_r = build_blks(dsd, randn_scales)
-        lat_r, vs_r, _ = run_denoise(stem, blks_r, head, lat0, ctx, cos3, sin3, sigmas, "a5_randn")
-        del blks_r
+        lat_r, vs_r = run_denoise(stem, blks_r, head, lat0, ctx, cos3, sin3, sigmas, "a5_randn")
+        del blks_r; gc.collect()
 
         # 3. Same a5 W8A8 with real-trajectory calib
         blks_q = build_blks(dsd, real_scales)
-        lat_q, vs_q, _ = run_denoise(stem, blks_q, head, lat0, ctx, cos3, sin3, sigmas, "a5_real")
-        del blks_q, dsd
+        lat_q, vs_q = run_denoise(stem, blks_q, head, lat0, ctx, cos3, sin3, sigmas, "a5_real")
+        del blks_q, dsd; gc.collect()
 
         for tag, vs, lt in [("a5_randn", vs_r, lat_r), ("a5_real", vs_q, lat_q)]:
             c0 = F.cosine_similarity(vs[0].flatten(), vs_ref[0].flatten(), dim=0).item()
