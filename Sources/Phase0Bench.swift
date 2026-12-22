@@ -69,12 +69,14 @@ func inspectHalf(_ pb: CVPixelBuffer) -> (nan: Int, inf: Int, meanAbs: Double, m
     return (nan, inf, sum / Double(max(1, n - nan - inf)), mx)
 }
 
-func auditComputePlan(url: URL, computeUnits: MLComputeUnits) async throws -> String {
+func auditComputePlan(url: URL, computeUnits: MLComputeUnits, functionName: String? = nil) async throws -> String {
     let cfg = MLModelConfiguration()
     cfg.computeUnits = computeUnits
+    if let fn = functionName { cfg.functionName = fn }
     let plan = try await MLComputePlan.load(contentsOf: url, configuration: cfg)
-    guard case let .program(prog) = plan.modelStructure, let mainFn = prog.functions["main"] else {
-        return "Plan: non-MLProgram"
+    let fk = functionName ?? "main"
+    guard case let .program(prog) = plan.modelStructure, let mainFn = prog.functions[fk] else {
+        return "Plan: non-MLProgram (\(fk))"
     }
     var ane = 0, gpu = 0, cpu = 0
     var fallbacks: [String] = []
@@ -310,4 +312,51 @@ func runAnimaBlk(url: URL, nb: Int, s: Int) throws -> String {
     let st = inspectHalf(yPB)
     return String(format: "load=%.1fms blk=%.2fms 28blk=%.2fs/step 8st=%.1fs nan=%d inf=%d mean=%.4f",
                   loadMs, perBlk, stepS, stepS * 8.0, st.nan, st.inf, st.meanAbs)
+}
+
+
+func runMFBlk(url: URL, fn: String, s: Int, ctxLen: Int = 512) throws -> String {
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .cpuAndNeuralEngine
+    cfg.functionName = fn
+    let tLoad = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
+    let xPB = try makePixelBuffer(width: s, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let yPB = try makePixelBuffer(width: s, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let ctxPB = try makePixelBuffer(width: ctxLen, height: 1024, format: kCVPixelFormatType_OneComponent16Half)
+    let cosPB = try makePixelBuffer(width: s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let sinPB = try makePixelBuffer(width: s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    fillHalf(xPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
+    fillHalf(ctxPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
+    fillHalf(cosPB) { _ in Float16(1.0) }
+    fillHalf(sinPB) { _ in Float16(0.0) }
+    let emb = try MLMultiArray(shape: shapeNS([1, 2048, 1, 1]), dataType: .float16)
+    let ep = emb.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<2048 { ep[i] = Float16(Float((i & 31) - 16) * 0.02) }
+    let lora = try MLMultiArray(shape: shapeNS([1, 6144, 1, 1]), dataType: .float16)
+    let lp = lora.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<6144 { lp[i] = Float16(Float((i & 31) - 16) * 0.01) }
+    let inp = try MLDictionaryFeatureProvider(dictionary: [
+        "x": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, 2048, 1, s]))),
+        "emb": MLFeatureValue(multiArray: emb),
+        "lora": MLFeatureValue(multiArray: lora),
+        "ctx": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: ctxPB, shape: shapeNS([1, 1024, 1, ctxLen]))),
+        "cos": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: cosPB, shape: shapeNS([1, 64, 1, s]))),
+        "sin": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: sinPB, shape: shapeNS([1, 64, 1, s]))),
+    ])
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["y": MLMultiArray(pixelBuffer: yPB, shape: shapeNS([1, 2048, 1, s]))]
+    for _ in 0..<2 { _ = try model.prediction(from: inp, options: opts) }
+    var times: [Double] = []
+    for _ in 0..<6 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: inp, options: opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let avgMs = (times.reduce(0, +) / Double(times.count)) * 1000.0
+    let stepS = avgMs * 28.0 / 1000.0
+    let st = inspectHalf(yPB)
+    return String(format: "%@ load=%.1fms blk=%.2fms 28blk=%.2fs/st 8st=%.1fs nan=%d inf=%d mean=%.4f",
+                  fn, loadMs, avgMs, stepS, stepS * 8.0, st.nan, st.inf, st.meanAbs)
 }

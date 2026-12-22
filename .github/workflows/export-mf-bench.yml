@@ -1,0 +1,25 @@
+name: Export MF Bench Block
+
+on:
+  workflow_dispatch:
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          python3 Scripts/export_mf_bench.py --out-dir build/mf_bench
+          cd build/mf_bench
+          zip -qry mf_b00.zip mf_b00.mlpackage
+          ls -lh mf_b00.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mf-b00-bench
+          path: build/mf_bench/mf_b00.zip
+          retention-days: 14
