@@ -199,6 +199,10 @@ if __name__ == "__main__":
     T = 512
     qtok = Tokenizer.from_file(hf_hub_download("Qwen/Qwen3-0.6B", "tokenizer.json"))
     ttok = Tokenizer.from_file(args.t5_tok)
+    if not hasattr(qtok, "encode") and hasattr(qtok, "compile"):
+        qtok = qtok.compile()
+    if not hasattr(ttok, "encode") and hasattr(ttok, "compile"):
+        ttok = ttok.compile()
     qids = qtok.encode(args.prompt, add_special_tokens=False).ids[:T]
     qlen = max(1, len(qids))
     qids = qids + [151643] * (T - len(qids))

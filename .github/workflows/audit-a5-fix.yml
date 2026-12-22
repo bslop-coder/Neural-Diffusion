@@ -13,7 +13,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub tokenizers pillow
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0" pillow
           curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
           python3 Scripts/audit_a5_fix.py --out-dir build/audit2 --t5-tok t5_tokenizer.json
           ls -lh build/audit2
