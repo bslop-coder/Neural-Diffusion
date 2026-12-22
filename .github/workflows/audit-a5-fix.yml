@@ -1,0 +1,24 @@
+name: Audit a5 FP16 + k_res + SmoothQuant
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub tokenizers pillow
+          curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+          python3 Scripts/audit_a5_fix.py --out-dir build/audit2 --t5-tok t5_tokenizer.json
+          ls -lh build/audit2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audit-a5-fix
+          path: build/audit2/
+          retention-days: 7
