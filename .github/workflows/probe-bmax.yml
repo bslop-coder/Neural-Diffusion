@@ -2,11 +2,20 @@ name: Probe DiT bmax
 
 on:
   workflow_dispatch:
+    inputs:
+      h:
+        default: "1024"
+      w:
+        default: "1024"
+      steps:
+        default: "3"
+      k_res:
+        default: "16.0"
 
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -15,4 +24,4 @@ jobs:
       - run: |
           pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0"
           curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
-          python3 Scripts/probe_bmax.py --t5-tok t5_tokenizer.json
+          python3 Scripts/probe_bmax.py --t5-tok t5_tokenizer.json --h "${{ inputs.h || '1024' }}" --w "${{ inputs.w || '1024' }}" --steps "${{ inputs.steps || '3' }}" --k-res "${{ inputs.k_res || '16.0' }}"
