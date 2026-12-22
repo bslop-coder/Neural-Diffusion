@@ -1,7 +1,7 @@
 import argparse, os, sys
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
-from coremltools.utils import MultiFunctionDescriptor, save_multifunction
+from coremltools.models.utils import MultiFunctionDescriptor, save_multifunction
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert_dit as cd
 
