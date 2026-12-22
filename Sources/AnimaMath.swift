@@ -61,6 +61,24 @@ enum AnimaMath {
         return m
     }
 
+    static func keyMask(seqLen: Int, validCount: Int) throws -> MLMultiArray {
+        let m = try MLMultiArray(shape: [1, NSNumber(value: seqLen), 1, 1], dataType: .float16)
+        let vc = max(1, min(validCount, seqLen))
+        let sC = m.strides[1].intValue
+        let p = m.dataPointer.assumingMemoryBound(to: Float16.self)
+        for k in 0..<seqLen { p[k * sC] = k < vc ? 0.0 : -10000.0 }
+        return m
+    }
+
+    static func validTokenMask(seqLen: Int, validCount: Int) throws -> MLMultiArray {
+        let m = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: seqLen)], dataType: .float16)
+        let vc = max(1, min(validCount, seqLen))
+        let sW = m.strides[3].intValue
+        let p = m.dataPointer.assumingMemoryBound(to: Float16.self)
+        for t in 0..<seqLen { p[t * sW] = t < vc ? 1.0 : 0.0 }
+        return m
+    }
+
     static func tSinVec(_ sigma: Float, dim: Int = 2048) throws -> MLMultiArray {
         let half = dim / 2
         let arr = try MLMultiArray(shape: [1, NSNumber(value: dim), 1, 1], dataType: .float16)

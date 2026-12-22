@@ -3,6 +3,10 @@ name: Convert Anima Text Encoders
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "adapter (fast mask fix) or all"
+        required: false
+        default: "adapter"
       seq_len:
         description: "Prompt token limit (128, 256, or 512)"
         required: false
@@ -20,25 +24,38 @@ jobs:
       - run: |
           pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
           mkdir -p build/text
-          python3 Scripts/convert_text.py --out-dir build/text --seq-len "${{ inputs.seq_len || '512' }}"
-          python3 -c 'import shutil; from huggingface_hub import hf_hub_download; shutil.copy(hf_hub_download("Qwen/Qwen3-0.6B","tokenizer.json"),"build/text/qwen3_tokenizer.json")'
-          curl -fsSL -o build/text/t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+          MODE="${{ inputs.mode || 'adapter' }}"
+          SL="${{ inputs.seq_len || '512' }}"
+          python3 Scripts/convert_text.py --out-dir build/text --seq-len "$SL" --mode "$MODE"
           cd build/text
-          zip -qry text_upgrade.zip qwen3_06b_w8a16.mlpackage llm_adapter.mlpackage text_meta.json
-          zip -qry qwen3_bundle.zip qwen3_06b_w8a16.mlpackage qwen3_embed_tokens.bin qwen3_tokenizer.json text_meta.json
-          zip -qry llm_adapter_bundle.zip llm_adapter.mlpackage t5_embed_tokens.bin t5_tokenizer.json
+          zip -qry llm_adapter_masked.zip llm_adapter.mlpackage text_meta.json
+          if [ "$MODE" = "all" ]; then
+            python3 -c 'import shutil; from huggingface_hub import hf_hub_download; shutil.copy(hf_hub_download("Qwen/Qwen3-0.6B","tokenizer.json"),"qwen3_tokenizer.json")'
+            curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+            zip -qry text_upgrade.zip qwen3_06b_w8a16.mlpackage llm_adapter.mlpackage text_meta.json
+            zip -qry qwen3_bundle.zip qwen3_06b_w8a16.mlpackage qwen3_embed_tokens.bin qwen3_tokenizer.json text_meta.json
+            zip -qry llm_adapter_bundle.zip llm_adapter.mlpackage t5_embed_tokens.bin t5_tokenizer.json
+          fi
           ls -lh *.zip
       - uses: actions/upload-artifact@v4
+        with:
+          name: llm-adapter-masked-${{ inputs.seq_len || '512' }}
+          path: build/text/llm_adapter_masked.zip
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        if: (inputs.mode || 'adapter') == 'all'
         with:
           name: text-${{ inputs.seq_len || '512' }}-upgrade
           path: build/text/text_upgrade.zip
           retention-days: 30
       - uses: actions/upload-artifact@v4
+        if: (inputs.mode || 'adapter') == 'all'
         with:
           name: qwen3-06b-w8a16
           path: build/text/qwen3_bundle.zip
           retention-days: 30
       - uses: actions/upload-artifact@v4
+        if: (inputs.mode || 'adapter') == 'all'
         with:
           name: llm-adapter-fp16
           path: build/text/llm_adapter_bundle.zip

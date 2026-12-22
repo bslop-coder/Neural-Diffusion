@@ -23,6 +23,7 @@ final class AnimaPipeline {
     private var ctxCache: [String: MLMultiArray] = [:]
     private var tokCache: [String: (q: Int, t: Int)] = [:]
     private var lastTextSeqLen = 0
+    private var lastAdapterMasked = false
 
     private func err(_ msg: String) -> NSError {
         NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
@@ -74,19 +75,22 @@ final class AnimaPipeline {
         ditAssets: [String: URL],
         sharedAssets: [String: URL],
         onStatus: (String) -> Void
-    ) throws -> ([String: MLMultiArray], [String: (q: Int, t: Int)], Int) {
+    ) throws -> ([String: MLMultiArray], [String: (q: Int, t: Int)], Int, Bool) {
         func find(_ k: String) -> URL? { ditAssets[k] ?? sharedAssets[k] }
         var theta = 1_000_000.0
         var textSeqLen = 128
+        var adapterMasked = false
         if let metaU = find("text_meta.json"), let d = try? Data(contentsOf: metaU),
            let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
             if let th = (j["rope_theta"] as? NSNumber)?.doubleValue { theta = th }
             if let sl = (j["seq_len"] as? NSNumber)?.intValue, sl > 0 { textSeqLen = sl }
+            if let am = j["adapter_masked"] as? Bool { adapterMasked = am }
         }
-        if lastTextSeqLen != textSeqLen {
+        if lastTextSeqLen != textSeqLen || lastAdapterMasked != adapterMasked {
             ctxCache.removeAll()
             tokCache.removeAll()
             lastTextSeqLen = textSeqLen
+            lastAdapterMasked = adapterMasked
         }
         var uniquePrompts: [String] = []
         for p in prompts where !uniquePrompts.contains(p) { uniquePrompts.append(p) }
@@ -104,6 +108,7 @@ final class AnimaPipeline {
             let (tc, ts) = try AnimaMath.rope1D(seqLen: textSeqLen, dim: 64, theta: 10_000.0)
             var qHidden: [String: MLMultiArray] = [:]
             var qRawMap: [String: Int] = [:]
+            var qLenMap: [String: Int] = [:]
             try autoreleasepool {
                 onStatus("Loading Qwen3-0.6B...")
                 let qModel = try loadSharedModel(stem: "qwen3_06b_w8a16", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
@@ -111,6 +116,7 @@ final class AnimaPipeline {
                     onStatus("Encoding text...")
                     let (qids, qlen, qRaw) = qBPE.encode(p, maxLen: textSeqLen)
                     qRawMap[p] = qRaw
+                    qLenMap[p] = qlen
                     let x = try EmbedLookup.load(binURL: qEmbURL, tokenIDs: qids, dim: 1024, seqLen: textSeqLen)
                     let mask = try AnimaMath.causalMask(seqLen: textSeqLen, validCount: qlen)
                     let inp = try MLDictionaryFeatureProvider(dictionary: ["x": x, "cos": qc, "sin": qs, "mask": mask])
@@ -125,7 +131,15 @@ final class AnimaPipeline {
                 for p in need {
                     let (tids, tRaw) = tUni.encode(p, maxLen: textSeqLen)
                     let te = try EmbedLookup.load(binURL: tEmbURL, tokenIDs: tids, dim: 1024, seqLen: textSeqLen)
-                    let inp = try MLDictionaryFeatureProvider(dictionary: ["qwen_h": qHidden[p]!, "t5_emb": te, "cos": tc, "sin": ts])
+                    var ad: [String: Any] = ["qwen_h": qHidden[p]!, "t5_emb": te, "cos": tc, "sin": ts]
+                    if adapterMasked {
+                        let tlen = max(1, min(tRaw, textSeqLen))
+                        let qlen = max(1, min(qLenMap[p] ?? 1, textSeqLen))
+                        ad["sa_mask"] = try AnimaMath.keyMask(seqLen: textSeqLen, validCount: tlen)
+                        ad["ca_mask"] = try AnimaMath.keyMask(seqLen: textSeqLen, validCount: qlen)
+                        ad["t_valid"] = try AnimaMath.validTokenMask(seqLen: textSeqLen, validCount: tlen)
+                    }
+                    let inp = try MLDictionaryFeatureProvider(dictionary: ad)
                     let out = try aModel.prediction(from: inp)
                     guard let c = out.featureValue(for: "ctx")?.multiArrayValue else { throw err("Missing ctx output") }
                     ctxCache[p] = c
@@ -144,7 +158,7 @@ final class AnimaPipeline {
             cOut[p] = ctxCache[p]!
             tOut[p] = tokCache[p] ?? (0, 0)
         }
-        return (cOut, tOut, textSeqLen)
+        return (cOut, tOut, textSeqLen, adapterMasked)
     }
 
     private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, lh: Int, lw: Int) throws -> [Float] {
@@ -272,7 +286,7 @@ final class AnimaPipeline {
         let useCFG = req.cfg > 1.001
         let t0 = CFAbsoluteTimeGetCurrent()
         let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
-        let (ctxMap, tokMap, textSeqLen) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+        let (ctxMap, tokMap, textSeqLen, adapterMasked) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
         let tTE = CFAbsoluteTimeGetCurrent() - t0
         if isCancelled() { throw err("Cancelled") }
         let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
@@ -329,8 +343,17 @@ final class AnimaPipeline {
         let qFlag = qTok > textSeqLen ? "!" : ""
         let tFlag = tTok > textSeqLen ? "!" : ""
         let vaeTag = tileCount > 1 ? String(format: "VAE %.2fs(%dt)", tVAE, tileCount) : String(format: "VAE %.2fs", tVAE)
-        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d | tok=%d%@/%d%@@%d | lat=%.2f/%.1f",
-                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, qTok, qFlag, tTok, tFlag, textSeqLen, sqrt(lVar), lMax)
+        let ctxArr = ctxMap[req.prompt]!
+        let cp = ctxArr.dataPointer.assumingMemoryBound(to: Float16.self)
+        var cMax: Float = 0, cBad = false
+        for i in 0..<ctxArr.count {
+            let v = Float(cp[i])
+            if !v.isFinite { cBad = true } else { cMax = max(cMax, abs(v)) }
+        }
+        let ctxTag = cBad ? "NaN!" : String(format: "%.1f", cMax)
+        let mTag = adapterMasked ? "m" : ""
+        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d | tok=%d%@/%d%@@%d%@ | ctx=%@ | lat=%.2f/%.1f",
+                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, sqrt(lVar), lMax)
         return GenResult(image: img, pngURL: pngURL, report: report)
     }
 }
