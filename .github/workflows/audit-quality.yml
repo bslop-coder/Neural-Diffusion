@@ -1,0 +1,24 @@
+name: Audit Anima Quality
+
+on:
+  workflow_dispatch:
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub tokenizers pillow
+          curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
+          python3 Scripts/audit_quality.py --out-dir build/audit --t5-tok t5_tokenizer.json
+          ls -lh build/audit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quality-audit
+          path: build/audit/
+          retention-days: 7
