@@ -27,6 +27,7 @@ final class GenVM: ObservableObject {
     @Published var status512: BucketStatus?
     @Published var status1024: BucketStatus?
     @Published var ramMB = availMB()
+    @Published var fpMB = footprintMB()
 
     private let pipeline = AnimaPipeline()
     private let cancelBox = CancelBox()
@@ -75,6 +76,7 @@ final class GenVM: ObservableObject {
         let comp = compatibleRes
         if !comp.isEmpty && !comp.contains(res) { res = comp[0] }
         ramMB = availMB()
+        fpMB = footprintMB()
     }
 
     func thermalText() -> String {
@@ -98,17 +100,17 @@ final class GenVM: ObservableObject {
         Task.detached(priority: .userInitiated) {
             do {
                 let r = try self.pipeline.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
-                    Task { @MainActor in self.status = msg; self.ramMB = availMB() }
+                    Task { @MainActor in self.status = msg; self.ramMB = availMB(); self.fpMB = footprintMB() }
                 }
                 await MainActor.run {
                     self.image = r.image; self.pngURL = r.pngURL; self.report = r.report
-                    self.status = "Done"; self.running = false; self.ramMB = availMB()
+                    self.status = "Done"; self.running = false; self.ramMB = availMB(); self.fpMB = footprintMB()
                     UIApplication.shared.isIdleTimerDisabled = false
                 }
             } catch {
                 await MainActor.run {
                     self.status = "ERR: \(error.localizedDescription)"; self.running = false
-                    self.ramMB = availMB(); UIApplication.shared.isIdleTimerDisabled = false
+                    self.ramMB = availMB(); self.fpMB = footprintMB(); UIApplication.shared.isIdleTimerDisabled = false
                 }
             }
         }
@@ -117,14 +119,16 @@ final class GenVM: ObservableObject {
 
 struct GenerateView: View {
     @StateObject private var vm = GenVM()
+    @FocusState private var kbFocused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    HStack {
-                        Text(String(format: "RAM %.0f MB | %@", vm.ramMB, vm.thermalText())).font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Text(String(format: "Free %.0f | FP %.0f MB | %@", vm.ramMB, vm.fpMB, vm.thermalText())).font(.caption).foregroundStyle(.secondary)
                         Spacer()
+                        Button("Log") { UIPasteboard.general.string = NaKliLog.tail(80); vm.status = "Log copied" }.font(.caption2).buttonStyle(.borderless)
                         Button { vm.checkAssets() } label: { Image(systemName: "arrow.clockwise").font(.caption) }.buttonStyle(.borderless)
                     }
                     if let sm = vm.statusMF, sm.ready {
@@ -152,8 +156,8 @@ struct GenerateView: View {
                     }
                 }
                 Section("Prompt") {
-                    TextField("Prompt", text: $vm.prompt, axis: .vertical).lineLimit(2...5)
-                    if vm.cfg > 1.001 { TextField("Negative prompt", text: $vm.negative, axis: .vertical).lineLimit(1...3) }
+                    TextField("Prompt", text: $vm.prompt, axis: .vertical).lineLimit(2...5).focused($kbFocused)
+                    if vm.cfg > 1.001 { TextField("Negative prompt", text: $vm.negative, axis: .vertical).lineLimit(1...3).focused($kbFocused) }
                 }
                 Section("Resolution & Sampler") {
                     HStack {
@@ -192,18 +196,20 @@ struct GenerateView: View {
                     HStack { Text(String(format: "Shift: %.1f", vm.shift)); Slider(value: $vm.shift, in: 1.0...6.0, step: 0.5) }
                     HStack {
                         Text("Seed")
-                        TextField("Seed", text: $vm.seedText).keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                        TextField("Seed", text: $vm.seedText).keyboardType(.numberPad).multilineTextAlignment(.trailing).focused($kbFocused)
                         Button { vm.seedText = String(UInt32.random(in: 1...999_999)) } label: { Image(systemName: "dice") }
                     }
                 }
                 Section {
                     HStack {
-                        Button(vm.running ? vm.status : "Generate") { vm.generate() }.buttonStyle(.borderedProminent).disabled(vm.running || !vm.selectedReady)
+                        Button(vm.running ? vm.status : "Generate") { kbFocused = false; vm.generate() }.buttonStyle(.borderedProminent).disabled(vm.running || !vm.selectedReady)
                         if vm.running { Button("Cancel", role: .destructive) { vm.cancel() }.buttonStyle(.bordered) }
                     }
                 }
             }
             .navigationTitle("NaKli")
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { kbFocused = false } } }
             .onAppear { vm.checkAssets() }
             .refreshable { vm.checkAssets() }
         }

@@ -360,3 +360,45 @@ func runMFBlk(url: URL, fn: String, s: Int, ctxLen: Int = 512) throws -> String 
     return String(format: "%@ load=%.1fms blk=%.2fms 28blk=%.2fs/st 8st=%.1fs nan=%d inf=%d mean=%.4f",
                   fn, loadMs, avgMs, stepS, stepS * 8.0, st.nan, st.inf, st.meanAbs)
 }
+
+
+func footprintMB() -> Double {
+    var info = task_vm_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return -1 }
+    return Double(info.phys_footprint) / 1_048_576.0
+}
+
+enum NaKliLog {
+    private static let lock = NSLock()
+    private static let fmt = ISO8601DateFormatter()
+    static var url: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("nakli.log")
+    }
+    static func write(_ msg: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard let data = "[\(fmt.string(from: Date()))] \(msg)\n".data(using: .utf8) else { return }
+        let u = url, fm = FileManager.default
+        if let sz = (try? fm.attributesOfItem(atPath: u.path)[.size] as? Int), sz > 262_144 {
+            try? data.write(to: u, options: .atomic)
+            return
+        }
+        if fm.fileExists(atPath: u.path), let fh = try? FileHandle(forWritingTo: u) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.synchronize()
+            try? fh.close()
+        } else {
+            try? data.write(to: u, options: .atomic)
+        }
+    }
+    static func tail(_ lines: Int = 80) -> String {
+        guard let s = try? String(contentsOf: url, encoding: .utf8) else { return "(empty)" }
+        return s.split(separator: "\n", omittingEmptySubsequences: false).suffix(lines).joined(separator: "\n")
+    }
+}

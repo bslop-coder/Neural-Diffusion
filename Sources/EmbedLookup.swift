@@ -85,10 +85,7 @@ enum AnimaAssets {
     }
 
     static func ensureDirs() {
-        let fm = FileManager.default
-        for b in ["AnimaMF", "Anima512", "Anima1024"] {
-            try? fm.createDirectory(at: rootDir(bucket: b), withIntermediateDirectories: true)
-        }
+        try? FileManager.default.createDirectory(at: rootDir(bucket: "AnimaMF"), withIntermediateDirectories: true)
     }
 
     static func mfBuckets(in assets: [String: URL]) -> [Int] {
@@ -103,7 +100,6 @@ enum AnimaAssets {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let root = rootDir(bucket: bucket)
-        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         let bases = [root, docs.appendingPathComponent("NaKliModels/\(bucket)", isDirectory: true)]
         var found: [String: URL] = [:]
         for base in bases where fm.fileExists(atPath: base.path) {

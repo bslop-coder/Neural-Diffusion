@@ -24,6 +24,46 @@ final class AnimaPipeline {
     private var tokCache: [String: (q: Int, t: Int)] = [:]
     private var lastTextSeqLen = 0
     private var lastAdapterMasked = false
+    private let cacheLock = NSLock()
+    private var cachedKey = ""
+    private var cachedStem: MLModel?
+    private var cachedBlks: [MLModel] = []
+    private var cachedHead: MLModel?
+    private var cachedPing: (MLMultiArray, MLMultiArray)?
+    private var memObs: NSObjectProtocol?
+
+    init() {
+        memObs = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.clearCache("memWarning")
+        }
+    }
+
+    deinit { if let o = memObs { NotificationCenter.default.removeObserver(o) } }
+
+    func clearCache(_ reason: String = "manual") {
+        cacheLock.lock()
+        let had = !cachedKey.isEmpty
+        cachedKey = ""; cachedStem = nil; cachedBlks = []; cachedHead = nil; cachedPing = nil
+        cacheLock.unlock()
+        if had { NaKliLog.write("CACHE clear (\(reason)) free=\(Int(availMB())) fp=\(Int(footprintMB()))") }
+    }
+
+    private func thermStr() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "Cool"
+        case .fair: return "Warm"
+        case .serious: return "Hot"
+        case .critical: return "Crit"
+        @unknown default: return "?"
+        }
+    }
+
+    private func sampleMem(_ minFree: inout Double, _ peakFP: inout Double) -> (Double, Double) {
+        let f = availMB(), p = footprintMB()
+        if f < minFree { minFree = f }
+        if p > peakFP { peakFP = p }
+        return (f, p)
+    }
 
     private func err(_ msg: String) -> NSError {
         NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
@@ -196,20 +236,27 @@ final class AnimaPipeline {
         return out
     }
 
-    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, lh: Int, lw: Int, isMF: Bool) throws -> [Float] {
+    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, ping: (MLMultiArray, MLMultiArray), lh: Int, lw: Int, isMF: Bool) throws -> ([Float], Double) {
         let sKey = isMF ? "patches" : "x_lat"
         let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: [sKey: xLat, "t_sin": tSin]))
         guard var h = sOut.featureValue(for: "x")?.multiArrayValue,
               let emb = sOut.featureValue(for: "emb")?.multiArrayValue,
               let lora = sOut.featureValue(for: "lora")?.multiArrayValue else { throw err("Bad stem outputs") }
-        for bm in blks {
-            let bOut = try bm.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": h, "emb": emb, "lora": lora, "ctx": ctx, "cos": cos3, "sin": sin3]))
-            guard let nh = bOut.featureValue(for: "y")?.multiArrayValue else { throw err("Bad block output") }
-            h = nh
+        let opts = MLPredictionOptions()
+        for (bi, bm) in blks.enumerated() {
+            let ob = (bi & 1) == 0 ? ping.0 : ping.1
+            opts.outputBackings = ["y": ob]
+            try autoreleasepool {
+                let inp = try MLDictionaryFeatureProvider(dictionary: ["x": h, "emb": emb, "lora": lora, "ctx": ctx, "cos": cos3, "sin": sin3])
+                _ = try bm.prediction(from: inp, options: opts)
+            }
+            h = ob
         }
         let hOut = try head.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": h, "emb": emb, "lora": lora]))
         guard let v = hOut.featureValue(for: isMF ? "patches" : "v_pred")?.multiArrayValue else { throw err("Bad head output") }
-        return isMF ? unpatchifyToFloats(v, lh: lh, lw: lw) : copyFP16ToFloats(v, h: lh, w: lw)
+        let tc0 = CFAbsoluteTimeGetCurrent()
+        let out = isMF ? unpatchifyToFloats(v, lh: lh, lw: lw) : copyFP16ToFloats(v, h: lh, w: lw)
+        return (out, CFAbsoluteTimeGetCurrent() - tc0)
     }
 
     private func tileOffsets(total: Int, tile: Int, step: Int) -> [Int] {
@@ -325,80 +372,104 @@ final class AnimaPipeline {
         }
         let lh = req.height / 8, lw = req.width / 8
         let useCFG = req.cfg > 1.001
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
-        let (ctxMap, tokMap, textSeqLen, adapterMasked) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
-        let tTE = CFAbsoluteTimeGetCurrent() - t0
-        if isCancelled() { throw err("Cancelled") }
-        let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
-        var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
-        let sigmas = (0...req.steps).map { i -> Float in
-            let u = Float(req.steps - i) / Float(req.steps)
-            return (req.shift * u) / (1.0 + (req.shift - 1.0) * u)
-        }
-        let tD0 = CFAbsoluteTimeGetCurrent()
-        try autoreleasepool {
-            onStatus("Loading \(bucket) stem...")
-            let stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
-            var blks: [MLModel] = []
-            blks.reserveCapacity(chunks.count)
-            for (idx, nm) in chunks.enumerated() {
-                if isCancelled() { throw err("Cancelled") }
-                onStatus("Loading \(idx + 1)/\(chunks.count) (\(nm))...")
-                blks.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus))
+        var minFree = availMB(), peakFP = footprintMB()
+        let rTag = useMF ? "(\(mfFn!))" : ""
+        NaKliLog.write("START \(req.width)x\(req.height)\(rTag) b=\(bucket) steps=\(req.steps) cfg=\(req.cfg) plen=\(req.prompt.count) free=\(Int(minFree)) fp=\(Int(peakFP)) \(thermStr())")
+        do {
+            let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
+            if minFree < 2000 { clearCache("lowMemBeforeTE") }
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let (ctxMap, tokMap, textSeqLen, adapterMasked) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+            let tTE = CFAbsoluteTimeGetCurrent() - t0
+            let (tf, tp) = sampleMem(&minFree, &peakFP)
+            let (qTok, tTok) = tokMap[req.prompt] ?? (0, 0)
+            NaKliLog.write(String(format: "TE %.2fs tok=%d/%d@%d free=%d fp=%d %@", tTE, qTok, tTok, textSeqLen, Int(tf), Int(tp), thermStr()))
+            if isCancelled() { throw err("Cancelled") }
+            let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
+            var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
+            let sigmas = (0...req.steps).map { i -> Float in let u = Float(req.steps - i) / Float(req.steps); return (req.shift * u) / (1.0 + (req.shift - 1.0) * u) }
+            let cacheKey = useMF ? "AnimaMF:\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
+            var stem: MLModel, blks: [MLModel], head: MLModel, ping: (MLMultiArray, MLMultiArray)
+            let tL0 = CFAbsoluteTimeGetCurrent()
+            cacheLock.lock()
+            let hit = cachedKey == cacheKey && cachedStem != nil && cachedHead != nil && cachedPing != nil && cachedBlks.count == chunks.count
+            if hit { stem = cachedStem!; blks = cachedBlks; head = cachedHead!; ping = cachedPing!; cacheLock.unlock() }
+            else {
+                cacheLock.unlock(); clearCache("switch")
+                onStatus("Loading \(bucket) stem...")
+                stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
+                var loaded: [MLModel] = []; loaded.reserveCapacity(chunks.count)
+                for (idx, nm) in chunks.enumerated() {
+                    if isCancelled() { throw err("Cancelled") }
+                    onStatus("Loading \(idx + 1)/\(chunks.count) (\(nm))...")
+                    loaded.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus))
+                }
+                onStatus("Loading \(bucket) head...")
+                head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
+                let aPB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+                let bPB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+                ping = (MLMultiArray(pixelBuffer: aPB, shape: shapeNS([1, 2048, 1, seqLen])), MLMultiArray(pixelBuffer: bPB, shape: shapeNS([1, 2048, 1, seqLen])))
+                blks = loaded
+                cacheLock.lock(); cachedKey = cacheKey; cachedStem = stem; cachedBlks = blks; cachedHead = head; cachedPing = ping; cacheLock.unlock()
             }
-            onStatus("Loading \(bucket) head...")
-            let head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
+            let tLoad = hit ? 0.0 : (CFAbsoluteTimeGetCurrent() - tL0)
+            let (lf, lp) = sampleMem(&minFree, &peakFP)
+            NaKliLog.write(String(format: "LOAD %.2fs hit=%d chunks=%d free=%d fp=%d %@", tLoad, hit ? 1 : 0, chunks.count, Int(lf), Int(lp), thermStr()))
+            let tR0 = CFAbsoluteTimeGetCurrent()
+            var tCPU = 0.0
             for i in 0..<req.steps {
                 if isCancelled() { throw err("Cancelled") }
                 onStatus("Step \(i + 1)/\(req.steps)...")
-                let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
-                let tSin = try AnimaMath.tSinVec(sigmas[i])
-                let vCond = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw, isMF: useMF)
-                let vFin: [Float]
-                if useCFG {
-                    let vUnc = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, lh: lh, lw: lw, isMF: useMF)
-                    vFin = zip(vUnc, vCond).map { $0 + req.cfg * ($1 - $0) }
-                } else { vFin = vCond }
-                let dt = sigmas[i + 1] - sigmas[i]
-                for j in 0..<lat.count { lat[j] += dt * vFin[j] }
+                let ts0 = CFAbsoluteTimeGetCurrent(); var sCPU = 0.0
+                try autoreleasepool {
+                    let tc0 = CFAbsoluteTimeGetCurrent()
+                    let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
+                    let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
+                    let (vCond, c1) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF); sCPU += c1
+                    let vFin: [Float]
+                    if useCFG {
+                        let (vUnc, c2) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF); sCPU += c2
+                        let tc1 = CFAbsoluteTimeGetCurrent(); vFin = zip(vUnc, vCond).map { $0 + req.cfg * ($1 - $0) }; sCPU += CFAbsoluteTimeGetCurrent() - tc1
+                    } else { vFin = vCond }
+                    let tc2 = CFAbsoluteTimeGetCurrent(); let dt = sigmas[i + 1] - sigmas[i]
+                    for j in 0..<lat.count { lat[j] += dt * vFin[j] }; sCPU += CFAbsoluteTimeGetCurrent() - tc2
+                }
+                tCPU += sCPU
+                let (sf, sp) = sampleMem(&minFree, &peakFP)
+                NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms free=%d fp=%d %@", i + 1, req.steps, (CFAbsoluteTimeGetCurrent() - ts0) * 1000.0, sCPU * 1000.0, Int(sf), Int(sp), thermStr()))
             }
+            let tRun = CFAbsoluteTimeGetCurrent() - tR0
+            if isCancelled() { throw err("Cancelled") }
+            let tV0 = CFAbsoluteTimeGetCurrent(); var imgOpt: UIImage?; var tileCount = 1
+            try autoreleasepool {
+                let vae = try loadSharedModel(stem: "vae_dec_512", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
+                let (decoded, usedTiles) = try decodeVAETiled(lat: lat, lh: lh, lw: lw, vae: vae, isCancelled: isCancelled, onStatus: onStatus)
+                imgOpt = decoded; tileCount = usedTiles
+            }
+            guard let img = imgOpt, let png = img.pngData() else { throw err("PNG encode failed") }
+            let tVAE = CFAbsoluteTimeGetCurrent() - tV0
+            let (vf, vp) = sampleMem(&minFree, &peakFP)
+            NaKliLog.write(String(format: "VAE %.2fs(%dt) free=%d fp=%d %@", tVAE, tileCount, Int(vf), Int(vp), thermStr()))
+            let outDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("NaKliOutputs", isDirectory: true)
+            try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+            let pngURL = outDir.appendingPathComponent("nakli_\(req.width)x\(req.height)_\(Int(Date().timeIntervalSince1970))_\(req.seed).png")
+            try png.write(to: pngURL, options: .atomic)
+            let lVar = lat.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(lat.count, 1))
+            let lMax = lat.reduce(Float(0)) { max($0, abs($1)) }
+            let qFlag = qTok > textSeqLen ? "!" : "", tFlag = tTok > textSeqLen ? "!" : ""
+            let vaeTag = tileCount > 1 ? String(format: "VAE %.2fs(%dt)", tVAE, tileCount) : String(format: "VAE %.2fs", tVAE)
+            let ctxArr = ctxMap[req.prompt]!; let cp = ctxArr.dataPointer.assumingMemoryBound(to: Float16.self)
+            var cMax: Float = 0, cBad = false
+            for i in 0..<ctxArr.count { let v = Float(cp[i]); if !v.isFinite { cBad = true } else { cMax = max(cMax, abs(v)) } }
+            let ctxTag = cBad ? "NaN!" : String(format: "%.1f", cMax), mTag = adapterMasked ? "m" : ""
+            let avgS = tRun / Double(max(req.steps, 1))
+            let report = String(format: "TE %.2fs | Load %.2fs | Run %.2fs(%.2fs/st) | CPU %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | ctx=%@ | fp=%.0fMB free=%.0fMB | lat=%.2f/%.1f",
+                                tTE, tLoad, tRun, avgS, tCPU, vaeTag, tTE + tLoad + tRun + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, peakFP, minFree, sqrt(lVar), lMax)
+            NaKliLog.write("DONE \(report)")
+            return GenResult(image: img, pngURL: pngURL, report: report)
+        } catch {
+            NaKliLog.write("ERR \(error.localizedDescription) free=\(Int(availMB())) fp=\(Int(footprintMB())) \(thermStr())")
+            throw error
         }
-        let tDiT = CFAbsoluteTimeGetCurrent() - tD0
-        if isCancelled() { throw err("Cancelled") }
-        let tV0 = CFAbsoluteTimeGetCurrent()
-        var imgOpt: UIImage?
-        var tileCount = 1
-        try autoreleasepool {
-            let vae = try loadSharedModel(stem: "vae_dec_512", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
-            let (decoded, usedTiles) = try decodeVAETiled(lat: lat, lh: lh, lw: lw, vae: vae, isCancelled: isCancelled, onStatus: onStatus)
-            imgOpt = decoded
-            tileCount = usedTiles
-        }
-        guard let img = imgOpt, let png = img.pngData() else { throw err("PNG encode failed") }
-        let tVAE = CFAbsoluteTimeGetCurrent() - tV0
-        let outDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("NaKliOutputs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
-        let pngURL = outDir.appendingPathComponent("nakli_\(req.width)x\(req.height)_\(Int(Date().timeIntervalSince1970))_\(req.seed).png")
-        try png.write(to: pngURL, options: .atomic)
-        let lVar = lat.reduce(Float(0)) { $0 + $1 * $1 } / Float(max(lat.count, 1))
-        let lMax = lat.reduce(Float(0)) { max($0, abs($1)) }
-        let (qTok, tTok) = tokMap[req.prompt] ?? (0, 0)
-        let qFlag = qTok > textSeqLen ? "!" : ""
-        let tFlag = tTok > textSeqLen ? "!" : ""
-        let vaeTag = tileCount > 1 ? String(format: "VAE %.2fs(%dt)", tVAE, tileCount) : String(format: "VAE %.2fs", tVAE)
-        let ctxArr = ctxMap[req.prompt]!
-        let cp = ctxArr.dataPointer.assumingMemoryBound(to: Float16.self)
-        var cMax: Float = 0, cBad = false
-        for i in 0..<ctxArr.count {
-            let v = Float(cp[i])
-            if !v.isFinite { cBad = true } else { cMax = max(cMax, abs(v)) }
-        }
-        let ctxTag = cBad ? "NaN!" : String(format: "%.1f", cMax)
-        let mTag = adapterMasked ? "m" : ""
-        let rTag = useMF ? "(\(mfFn!))" : ""
-        let report = String(format: "TE %.2fs | DiT %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | ctx=%@ | lat=%.2f/%.1f",
-                            tTE, tDiT, vaeTag, tTE + tDiT + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, sqrt(lVar), lMax)
-        return GenResult(image: img, pngURL: pngURL, report: report)
     }
 }
