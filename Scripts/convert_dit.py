@@ -86,10 +86,11 @@ class DiTHead(nn.Module):
         return y.view(1, 2, 2, 16, self.hp, self.wp).permute(0, 3, 4, 1, 5, 2).reshape(1, 16, self.hp * 2, self.wp * 2)
 
 class DiTBlk(nn.Module):
-    def __init__(self, sd, i, qt, k_res=1.0, s1=None, s2=None):
+    def __init__(self, sd, i, qt, k_res=1.0, s1=None, s2=None, qt_ca=None):
         super().__init__()
         p = f"model.diffusion_model.blocks.{i}"
         self.qt = qt
+        self.qt_ca = qt_ca if qt_ca is not None else qt
         self.sq, self.sk, self.sv, self.so = [ld_conv(sd[f"{p}.self_attn.{k}.weight"]) for k in ("q_proj", "k_proj", "v_proj", "output_proj")]
         self.cq, self.ck, self.cv, self.co = [ld_conv(sd[f"{p}.cross_attn.{k}.weight"]) for k in ("q_proj", "k_proj", "v_proj", "output_proj")]
         self.sqn, self.skn = RMS4D(sd[f"{p}.self_attn.q_norm.weight"]), RMS4D(sd[f"{p}.self_attn.k_norm.weight"])
@@ -127,7 +128,7 @@ class DiTBlk(nn.Module):
         for qi, ki, vi in zip(torch.split(q4, 1, dim=1), torch.split(k4, 1, dim=1), torch.split(v4, 1, dim=1)):
             qc, kc, vc = qi.view(1, DH, 1, s), ki.view(1, DH, 1, tc), vi.view(1, DH, 1, tc)
             qs = []
-            for qti in torch.split(qc, self.qt, dim=3):
+            for qti in torch.split(qc, self.qt if cos is not None else self.qt_ca, dim=3):
                 a = torch.softmax(torch.einsum("bchq,bchk->bkhq", qti, kc) * self.scale, dim=1)
                 qs.append(torch.einsum("bkhq,bchk->bchq", a, vc))
             outs.append(torch.cat(qs, dim=3))
@@ -147,13 +148,14 @@ class DiTBlk(nn.Module):
         return x + gt * h2
 
 class Chunk(nn.Module):
-    def __init__(self, sd, idxs, qt, k_res=1.0, sq_s1=None, sq_s2=None, w8a16_blks=()):
+    def __init__(self, sd, idxs, qt, k_res=1.0, sq_s1=None, sq_s2=None, w8a16_blks=(), qt_ca=None):
         super().__init__()
         sk = set(w8a16_blks)
         self.blks = nn.ModuleList([
             DiTBlk(sd, i, qt, k_res=k_res,
                    s1=(sq_s1[i] if (sq_s1 is not None and i not in sk) else None),
-                   s2=(sq_s2[i] if (sq_s2 is not None and i not in sk) else None))
+                   s2=(sq_s2[i] if (sq_s2 is not None and i not in sk) else None),
+                   qt_ca=qt_ca)
             for i in idxs
         ])
     def forward(self, x, emb, lora, ctx, cos, sin):
@@ -367,10 +369,10 @@ def calibrate_real(sd, t5_tok_path, chp, cwp, k_res, sq_alpha):
         ct_mod.AdapterAttn.forward = orig_af
         DiTBlk._attn = orig_da
 
-def export_chunk(sd, idxs, scales, out_dir, s, qt, k_res, sq_s1, sq_s2, w8a16_blks=()):
+def export_chunk(sd, idxs, scales, out_dir, s, qt, k_res, sq_s1, sq_s2, w8a16_blks=(), qt_ca=None):
     t0 = time.time()
     sk = set(w8a16_blks)
-    mod = Chunk(sd, idxs, qt, k_res=k_res, sq_s1=sq_s1, sq_s2=sq_s2, w8a16_blks=sk).eval()
+    mod = Chunk(sd, idxs, qt, k_res=k_res, sq_s1=sq_s1, sq_s2=sq_s2, w8a16_blks=sk, qt_ca=qt_ca).eval()
     with torch.no_grad():
         tr = torch.jit.trace(mod, (torch.randn(1, D, 1, s), torch.randn(1, D, 1, 1), torch.randn(1, 3 * D, 1, 1), torch.randn(1, CTX, 1, TCTX), torch.ones(1, DH // 2, 1, s), torch.zeros(1, DH // 2, 1, s)))
     ins = [

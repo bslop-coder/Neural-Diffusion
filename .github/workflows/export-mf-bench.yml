@@ -23,3 +23,27 @@ jobs:
           name: mf-b00-bench
           path: build/mf_bench/mf_b00.zip
           retention-days: 14
+
+  compile-mac:
+    needs: export
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mf-b00-bench
+          path: dl
+      - run: |
+          unzip -q dl/mf_b00.zip -d work
+          mkdir -p out
+          xcrun coremlcompiler compile work/mf_b00.mlpackage out --platform ios
+          du -sh work/mf_b00.mlpackage out/mf_b00.mlmodelc
+          ls -la out/mf_b00.mlmodelc out/mf_b00.mlmodelc/weights 2>/dev/null || true
+          head -c 48 out/mf_b00.mlmodelc/model.mil | xxd
+          cd out && zip -qry mf_b00_c.zip mf_b00.mlmodelc
+          ls -lh mf_b00_c.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mf-b00-bench-mlmodelc
+          path: out/mf_b00_c.zip
+          retention-days: 14
