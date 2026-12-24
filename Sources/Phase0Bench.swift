@@ -402,3 +402,71 @@ enum NaKliLog {
         return s.split(separator: "\n", omittingEmptySubsequences: false).suffix(lines).joined(separator: "\n")
     }
 }
+
+
+func runLoRABlk(url: URL, fn: String, s: Int, ctxLen: Int = 512, r: Int = 32) throws -> String {
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .cpuAndNeuralEngine
+    cfg.functionName = fn
+    let tLoad = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad) * 1000.0
+    let xPB = try makePixelBuffer(width: s, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let yPB = try makePixelBuffer(width: s, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let ctxPB = try makePixelBuffer(width: ctxLen, height: 1024, format: kCVPixelFormatType_OneComponent16Half)
+    let cosPB = try makePixelBuffer(width: s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let sinPB = try makePixelBuffer(width: s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    fillHalf(xPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
+    fillHalf(ctxPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
+    fillHalf(cosPB) { _ in Float16(1.0) }
+    fillHalf(sinPB) { _ in Float16(0.0) }
+    let emb = try MLMultiArray(shape: shapeNS([1, 2048, 1, 1]), dataType: .float16)
+    let ep = emb.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<2048 { ep[i] = Float16(Float((i & 31) - 16) * 0.02) }
+    let lora = try MLMultiArray(shape: shapeNS([1, 6144, 1, 1]), dataType: .float16)
+    let lp = lora.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<6144 { lp[i] = Float16(Float((i & 31) - 16) * 0.01) }
+    let slots: [(String, Int, Int)] = [
+        ("sq", 2048, 2048), ("sk", 2048, 2048), ("sv", 2048, 2048), ("so", 2048, 2048),
+        ("cq", 2048, 2048), ("ck", 1024, 2048), ("cv", 1024, 2048), ("co", 2048, 2048),
+        ("fc1", 2048, 8192), ("fc2", 8192, 2048),
+    ]
+    var dict: [String: Any] = [
+        "x": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, 2048, 1, s]))),
+        "emb": MLFeatureValue(multiArray: emb),
+        "lora": MLFeatureValue(multiArray: lora),
+        "ctx": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: ctxPB, shape: shapeNS([1, 1024, 1, ctxLen]))),
+        "cos": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: cosPB, shape: shapeNS([1, 64, 1, s]))),
+        "sin": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: sinPB, shape: shapeNS([1, 64, 1, s]))),
+    ]
+    var arrs: [(MLMultiArray, MLMultiArray, Int, Int)] = []
+    for (nm, cin, cout) in slots {
+        let a = try MLMultiArray(shape: shapeNS([1, 1, r, cin]), dataType: .float16)
+        let b = try MLMultiArray(shape: shapeNS([1, 1, cout, r]), dataType: .float16)
+        memset(a.dataPointer, 0, r * cin * 2); memset(b.dataPointer, 0, cout * r * 2)
+        dict["la_\(nm)"] = MLFeatureValue(multiArray: a); dict["lb_\(nm)"] = MLFeatureValue(multiArray: b)
+        arrs.append((a, b, cin, cout))
+    }
+    let inp = try MLDictionaryFeatureProvider(dictionary: dict)
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["y": MLMultiArray(pixelBuffer: yPB, shape: shapeNS([1, 2048, 1, s]))]
+    _ = try model.prediction(from: inp, options: opts)
+    let zSt = inspectHalf(yPB)
+    for (k, t) in arrs.enumerated() {
+        let ap = t.0.dataPointer.assumingMemoryBound(to: Float16.self)
+        let bp = t.1.dataPointer.assumingMemoryBound(to: Float16.self)
+        for i in 0..<(r * t.2) { ap[i] = Float16(Float(((i + k * 5) & 31) - 16) * 0.002) }
+        for i in 0..<(t.3 * r) { bp[i] = Float16(Float(((i + k * 3) & 31) - 16) * 0.002) }
+    }
+    for _ in 0..<2 { _ = try model.prediction(from: inp, options: opts) }
+    var times: [Double] = []
+    for _ in 0..<6 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: inp, options: opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let avgMs = (times.reduce(0, +) / Double(times.count)) * 1000.0
+    let st = inspectHalf(yPB)
+    return String(format: "%@ load=%.1fms blk=%.2fms 28blk=%.2fs/st 8st=%.1fs zMean=%.4f lMean=%.4f nan=%d inf=%d",
+                  fn, loadMs, avgMs, avgMs * 28.0 / 1000.0, avgMs * 28.0 * 8.0 / 1000.0, zSt.meanAbs, st.meanAbs, st.nan, st.inf)
+}
