@@ -86,6 +86,7 @@ enum AnimaAssets {
 
     static func ensureDirs() {
         try? FileManager.default.createDirectory(at: rootDir(bucket: "AnimaMF"), withIntermediateDirectories: true)
+        LoRAInfo.ensureDir()
     }
 
     static func mfBuckets(in assets: [String: URL]) -> [Int] {
@@ -94,6 +95,16 @@ enum AnimaAssets {
               (j["format"] as? String) == "mf",
               let arr = j["buckets"] as? [NSNumber] else { return [] }
         return arr.map(\.intValue).filter { $0 > 0 }.sorted()
+    }
+
+    static func mfMeta(in assets: [String: URL]) -> (buckets: [Int], loraRank: Int, kRes: Float) {
+        guard let u = assets["dit_meta.json"], let d = try? Data(contentsOf: u),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              (j["format"] as? String) == "mf",
+              let arr = j["buckets"] as? [NSNumber] else { return ([], 0, 16.0) }
+        let lr = (j["lora_rank"] as? NSNumber)?.intValue ?? 0
+        let kr = (j["k_res"] as? NSNumber)?.floatValue ?? 16.0
+        return (arr.map(\.intValue).filter { $0 > 0 }.sorted(), lr, kr)
     }
 
     static func scan(bucket: String = "Anima512") -> [String: URL] {

@@ -28,6 +28,9 @@ final class GenVM: ObservableObject {
     @Published var status1024: BucketStatus?
     @Published var ramMB = availMB()
     @Published var fpMB = footprintMB()
+    @Published var loraRank = 0
+    @Published var loraFiles: [String] = []
+    @Published var loraSlots: [LoRASlotConfig] = (0..<4).map { _ in LoRASlotConfig() }
 
     private let pipeline = AnimaPipeline()
     private let cancelBox = CancelBox()
@@ -70,7 +73,9 @@ final class GenVM: ObservableObject {
     func checkAssets() {
         AnimaAssets.ensureDirs()
         statusMF = AnimaAssets.status(bucket: "AnimaMF")
-        mfBuckets = AnimaAssets.mfBuckets(in: AnimaAssets.scan(bucket: "AnimaMF"))
+        let mm = AnimaAssets.mfMeta(in: AnimaAssets.scan(bucket: "AnimaMF"))
+        mfBuckets = mm.buckets; loraRank = mm.loraRank; loraFiles = LoRAInfo.listFiles()
+        for i in 0..<loraSlots.count where !loraSlots[i].file.isEmpty && !loraFiles.contains(loraSlots[i].file) { loraSlots[i].file = "" }
         status512 = AnimaAssets.status(bucket: "Anima512")
         status1024 = AnimaAssets.status(bucket: "Anima1024")
         let comp = compatibleRes
@@ -96,7 +101,7 @@ final class GenVM: ObservableObject {
         running = true; cancelBox.set(false); report = ""; status = "Starting..."
         UIApplication.shared.isIdleTimerDisabled = true
         let seed = UInt64(seedText.trimmingCharacters(in: .whitespaces)) ?? 42
-        let req = GenRequest(prompt: prompt, negative: negative, width: res.w, height: res.h, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed)
+        let req = GenRequest(prompt: prompt, negative: negative, width: res.w, height: res.h, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed, loras: loraSlots)
         Task.detached(priority: .userInitiated) {
             do {
                 let r = try self.pipeline.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
@@ -132,7 +137,7 @@ struct GenerateView: View {
                         Button { vm.checkAssets() } label: { Image(systemName: "arrow.clockwise").font(.caption) }.buttonStyle(.borderless)
                     }
                     if let sm = vm.statusMF, sm.ready {
-                        Text("AnimaMF: ready (\(sm.chunkCount) chunks · \(vm.mfBuckets.count) buckets)").font(.caption2).foregroundStyle(.green)
+                        Text("AnimaMF: ready (\(sm.chunkCount) chunks · \(vm.mfBuckets.count) buckets\(vm.loraRank > 0 ? " · LoRA R\(vm.loraRank)" : ""))").font(.caption2).foregroundStyle(.green)
                     } else {
                         HStack(spacing: 10) {
                             if let s5 = vm.status512 { Text(s5.summary).font(.caption2).foregroundStyle(s5.ready ? .green : .orange) }
@@ -198,6 +203,28 @@ struct GenerateView: View {
                         Text("Seed")
                         TextField("Seed", text: $vm.seedText).keyboardType(.numberPad).multilineTextAlignment(.trailing).focused($kbFocused)
                         Button { vm.seedText = String(UInt32.random(in: 1...999_999)) } label: { Image(systemName: "dice") }
+                    }
+                }
+                if vm.loraRank > 0 {
+                    Section("LoRAs (R\(vm.loraRank), up to 4)") {
+                        if vm.loraFiles.isEmpty {
+                            Text("Drop .safetensors LoRAs into Files → On My iPhone → NaKli → LoRAs/ then tap refresh.").font(.caption2).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(0..<4, id: \.self) { i in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Picker("LoRA \(i + 1)", selection: $vm.loraSlots[i].file) {
+                                        Text("None").tag("")
+                                        ForEach(vm.loraFiles, id: \.self) { fn in Text(fn).tag(fn) }
+                                    }
+                                    if !vm.loraSlots[i].file.isEmpty {
+                                        HStack {
+                                            Text(String(format: "%.2f", vm.loraSlots[i].strength)).font(.caption.monospacedDigit()).frame(width: 44, alignment: .leading)
+                                            Slider(value: $vm.loraSlots[i].strength, in: Float(-1.5)...Float(1.5), step: Float(0.05))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Section {

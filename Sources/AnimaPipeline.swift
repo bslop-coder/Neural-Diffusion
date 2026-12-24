@@ -11,6 +11,7 @@ struct GenRequest {
     var cfg: Float = 1.0
     var shift: Float = 3.0
     var seed: UInt64 = 42
+    var loras: [LoRASlotConfig] = []
 }
 
 struct GenResult {
@@ -30,6 +31,7 @@ final class AnimaPipeline {
     private var cachedBlks: [MLModel] = []
     private var cachedHead: MLModel?
     private var cachedPing: (MLMultiArray, MLMultiArray)?
+    private var cachedLoRA: LoRABuffer?
     private var memObs: NSObjectProtocol?
 
     init() {
@@ -44,6 +46,7 @@ final class AnimaPipeline {
         cacheLock.lock()
         let had = !cachedKey.isEmpty
         cachedKey = ""; cachedStem = nil; cachedBlks = []; cachedHead = nil; cachedPing = nil
+        if reason != "switch" { cachedLoRA = nil }
         cacheLock.unlock()
         if had { NaKliLog.write("CACHE clear (\(reason)) free=\(Int(availMB())) fp=\(Int(footprintMB()))") }
     }
@@ -236,7 +239,7 @@ final class AnimaPipeline {
         return out
     }
 
-    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, ping: (MLMultiArray, MLMultiArray), lh: Int, lw: Int, isMF: Bool) throws -> ([Float], Double) {
+    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, ping: (MLMultiArray, MLMultiArray), lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer? = nil) throws -> ([Float], Double) {
         let sKey = isMF ? "patches" : "x_lat"
         let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: [sKey: xLat, "t_sin": tSin]))
         guard var h = sOut.featureValue(for: "x")?.multiArrayValue,
@@ -247,7 +250,14 @@ final class AnimaPipeline {
             let ob = (bi & 1) == 0 ? ping.0 : ping.1
             opts.outputBackings = ["y": ob]
             try autoreleasepool {
-                let inp = try MLDictionaryFeatureProvider(dictionary: ["x": h, "emb": emb, "lora": lora, "ctx": ctx, "cos": cos3, "sin": sin3])
+                var dict: [String: Any] = ["x": h, "emb": emb, "lora": lora, "ctx": ctx, "cos": cos3, "sin": sin3]
+                if let lb = loraBuf {
+                    for (sn, _, _) in LoRAInfo.slots {
+                        let (ta, tb) = lb.tensors(block: bi, slot: sn)
+                        dict["la_\(sn)"] = ta; dict["lb_\(sn)"] = tb
+                    }
+                }
+                let inp = try MLDictionaryFeatureProvider(dictionary: dict)
                 _ = try bm.prediction(from: inp, options: opts)
             }
             h = ob
@@ -415,6 +425,20 @@ final class AnimaPipeline {
             let tLoad = hit ? 0.0 : (CFAbsoluteTimeGetCurrent() - tL0)
             let (lf, lp) = sampleMem(&minFree, &peakFP)
             NaKliLog.write(String(format: "LOAD %.2fs hit=%d chunks=%d free=%d fp=%d %@", tLoad, hit ? 1 : 0, chunks.count, Int(lf), Int(lp), thermStr()))
+            let mMeta: (buckets: [Int], loraRank: Int, kRes: Float) = useMF ? AnimaAssets.mfMeta(in: mfAssets) : ([], 0, 16.0)
+            var loraBuf: LoRABuffer? = nil
+            if mMeta.loraRank > 0 {
+                let act = req.loras.filter { !$0.file.isEmpty && abs($0.strength) > 1e-4 }
+                let lk = act.isEmpty ? "none:\(mMeta.loraRank)" : "\(mMeta.loraRank)|\(mMeta.kRes)|" + act.map { "\($0.file)=\(String(format: "%.3f", $0.strength))" }.joined(separator: ",")
+                if let cl = cachedLoRA, cl.key == lk { loraBuf = cl }
+                else {
+                    onStatus(act.isEmpty ? "Preparing LoRA..." : "Fusing \(act.count) LoRA(s)...")
+                    let tl0 = CFAbsoluteTimeGetCurrent()
+                    let nb = try LoRALoader.load(configs: req.loras, rank: mMeta.loraRank, kRes: mMeta.kRes)
+                    cachedLoRA = nb; loraBuf = nb
+                    NaKliLog.write(String(format: "LORA_PREP %.2fs %@", CFAbsoluteTimeGetCurrent() - tl0, nb.summary))
+                }
+            }
             let tR0 = CFAbsoluteTimeGetCurrent()
             var tCPU = 0.0
             for i in 0..<req.steps {
@@ -425,10 +449,10 @@ final class AnimaPipeline {
                     let tc0 = CFAbsoluteTimeGetCurrent()
                     let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                     let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
-                    let (vCond, c1) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF); sCPU += c1
+                    let (vCond, c1) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf); sCPU += c1
                     let vFin: [Float]
                     if useCFG {
-                        let (vUnc, c2) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF); sCPU += c2
+                        let (vUnc, c2) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf); sCPU += c2
                         let tc1 = CFAbsoluteTimeGetCurrent(); vFin = zip(vUnc, vCond).map { $0 + req.cfg * ($1 - $0) }; sCPU += CFAbsoluteTimeGetCurrent() - tc1
                     } else { vFin = vCond }
                     let tc2 = CFAbsoluteTimeGetCurrent(); let dt = sigmas[i + 1] - sigmas[i]
@@ -463,8 +487,9 @@ final class AnimaPipeline {
             for i in 0..<ctxArr.count { let v = Float(cp[i]); if !v.isFinite { cBad = true } else { cMax = max(cMax, abs(v)) } }
             let ctxTag = cBad ? "NaN!" : String(format: "%.1f", cMax), mTag = adapterMasked ? "m" : ""
             let avgS = tRun / Double(max(req.steps, 1))
-            let report = String(format: "TE %.2fs | Load %.2fs | Run %.2fs(%.2fs/st) | CPU %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | ctx=%@ | fp=%.0fMB free=%.0fMB | lat=%.2f/%.1f",
-                                tTE, tLoad, tRun, avgS, tCPU, vaeTag, tTE + tLoad + tRun + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, peakFP, minFree, sqrt(lVar), lMax)
+            let lTag = (loraBuf != nil && loraBuf!.summary != "None") ? " | \(loraBuf!.summary)" : ""
+            let report = String(format: "TE %.2fs | Load %.2fs | Run %.2fs(%.2fs/st) | CPU %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | ctx=%@%@ | fp=%.0fMB free=%.0fMB | lat=%.2f/%.1f",
+                                tTE, tLoad, tRun, avgS, tCPU, vaeTag, tTE + tLoad + tRun + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, lTag, peakFP, minFree, sqrt(lVar), lMax)
             NaKliLog.write("DONE \(report)")
             return GenResult(image: img, pngURL: pngURL, report: report)
         } catch {
