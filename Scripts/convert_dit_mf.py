@@ -1,14 +1,41 @@
 import argparse, gc, json, os, shutil, sys, time
 import coremltools as ct
+import coremltools.optimize as cto
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from coremltools.converters.mil import Builder as mb
+from coremltools.converters.mil.mil.scope import ScopeInfo, ScopeSource
 from coremltools.models.utils import MultiFunctionDescriptor, save_multifunction
 from huggingface_hub import hf_hub_download
 from safetensors.torch import load_file
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convert_dit as cd
+
+SLOTS = [
+    ("sq", 2048, 2048), ("sk", 2048, 2048), ("sv", 2048, 2048), ("so", 2048, 2048),
+    ("cq", 2048, 2048), ("ck", 1024, 2048), ("cv", 1024, 2048), ("co", 2048, 2048),
+    ("fc1", 2048, 8192), ("fc2", 8192, 2048),
+]
+
+def lmm(conv, x, a, b):
+    _, cin, _, sq = x.shape
+    return conv(x) + torch.matmul(b, torch.matmul(a, x.view(1, 1, cin, sq))).view(1, b.shape[2], 1, sq)
+
+class LoRADiTBlk(cd.DiTBlk):
+    def forward(self, x, emb, lora, ctx, cos, sin,
+                la_sq, lb_sq, la_sk, lb_sk, la_sv, lb_sv, la_so, lb_so,
+                la_cq, lb_cq, la_ck, lb_ck, la_cv, lb_cv, la_co, lb_co,
+                la_fc1, lb_fc1, la_fc2, lb_fc2):
+        xn, gt = self._mod(self.ms1, self.ms2, emb, lora, x)
+        q, k, v = lmm(self.sq, xn, la_sq, lb_sq), lmm(self.sk, xn, la_sk, lb_sk), lmm(self.sv, xn, la_sv, lb_sv)
+        x = x + gt * lmm(self.so, self._attn(q, k, v, self.sqn, self.skn, cos, sin), la_so, lb_so)
+        xn, gt = self._mod(self.mc1, self.mc2, emb, lora, x)
+        q, k, v = lmm(self.cq, xn, la_cq, lb_cq), lmm(self.ck, ctx, la_ck, lb_ck), lmm(self.cv, ctx, la_cv, lb_cv)
+        x = x + gt * lmm(self.co, self._attn(q, k, v, self.cqn, self.ckn, None, None), la_co, lb_co)
+        xn, gt = self._mod(self.mm1, self.mm2, emb, lora, x, self.inv_s1)
+        return x + gt * lmm(self.fc2, F.gelu(lmm(self.fc1, xn, la_fc1, lb_fc1)), la_fc2, lb_fc2)
 
 class MFStem(nn.Module):
     def __init__(self, sd, k_res=1.0):
@@ -28,20 +55,78 @@ class MFHead(nn.Module):
 def dir_mb(path):
     return sum(os.path.getsize(os.path.join(r, fn)) for r, _, fs in os.walk(path) for fn in fs) / 1_048_576.0
 
-def verify_equiv(sd, k_res):
+def verify_equiv(sd, k_res, lora_r, qt_ca):
     ms, mh = MFStem(sd, k_res).eval(), MFHead(sd).eval()
     with torch.no_grad():
         for hp, wp in ((32, 32), (48, 64)):
             os_, oh = cd.DiTStem(sd, k_res).eval(), cd.DiTHead(sd, hp, wp).eval()
             lat, ts = torch.randn(1, 16, hp * 2, wp * 2), torch.randn(1, cd.D, 1, 1)
             xp = torch.cat([lat, torch.zeros(1, 1, hp * 2, wp * 2)], dim=1).view(1, 17, hp, 2, wp, 2).permute(0, 1, 3, 5, 2, 4).reshape(1, 68, 1, hp * wp)
-            d1 = (os_(lat, ts)[0] - ms(xp, ts)[0]).abs().max().item()
-            assert d1 < 1e-5, f"stem mismatch {hp}x{wp}: {d1}"
+            assert (os_(lat, ts)[0] - ms(xp, ts)[0]).abs().max().item() < 1e-5
             x, emb, lora = torch.randn(1, cd.D, 1, hp * wp), torch.randn(1, cd.D, 1, 1), torch.randn(1, 3 * cd.D, 1, 1)
             yp = mh(x, emb, lora).view(1, 2, 2, 16, hp, wp).permute(0, 3, 4, 1, 5, 2).reshape(1, 16, hp * 2, wp * 2)
-            d2 = (oh(x, emb, lora) - yp).abs().max().item()
-            assert d2 < 1e-5, f"head mismatch {hp}x{wp}: {d2}"
-    print("Equivalence OK: (32,32) and (48,64) stem/head exact", flush=True)
+            assert (oh(x, emb, lora) - yp).abs().max().item() < 1e-5
+        if lora_r > 0:
+            torch.manual_seed(7)
+            ref = cd.DiTBlk(sd, 0, 256, k_res=1.0, qt_ca=qt_ca).eval()
+            lm = LoRADiTBlk(sd, 0, 256, k_res=k_res, qt_ca=qt_ca).eval()
+            xs = (torch.randn(1, cd.D, 1, 1024), torch.randn(1, cd.D, 1, 1), torch.randn(1, 3 * cd.D, 1, 1),
+                  torch.randn(1, cd.CTX, 1, cd.TCTX), torch.ones(1, cd.DH // 2, 1, 1024), torch.zeros(1, cd.DH // 2, 1, 1024))
+            l_in = []
+            for nm, cin, cout in SLOTS:
+                a, b = torch.randn(1, 1, lora_r, cin) * 0.02, torch.randn(1, 1, cout, lora_r) * 0.02
+                getattr(ref, nm).weight.data.add_((b[0, 0] @ a[0, 0]).view(cout, cin, 1, 1))
+                l_in.extend([a, b / k_res if nm in ("so", "co", "fc2") else b])
+            diff = (ref(*xs) / k_res - lm(xs[0] / k_res, *xs[1:], *l_in)).abs().max().item()
+            assert diff < 1e-4, f"LoRA equiv fail: {diff}"
+            print(f"Equivalence OK: stem/head + LoRA r={lora_r} max_diff={diff:.2e}", flush=True)
+        else:
+            print("Equivalence OK: stem/head exact", flush=True)
+
+def export_lora_blk(sd, bi, scales, out_dir, s, qt, qt_ca, k_res, w8a16_blks, r):
+    t0 = time.time()
+    mod = LoRADiTBlk(sd, bi, qt, k_res=k_res, qt_ca=qt_ca).eval()
+    bt = (torch.randn(1, cd.D, 1, s), torch.randn(1, cd.D, 1, 1), torch.randn(1, 3 * cd.D, 1, 1),
+          torch.randn(1, cd.CTX, 1, cd.TCTX), torch.ones(1, cd.DH // 2, 1, s), torch.zeros(1, cd.DH // 2, 1, s))
+    ins = [
+        ct.TensorType(name="x", shape=(1, cd.D, 1, s), dtype=np.float16),
+        ct.TensorType(name="emb", shape=(1, cd.D, 1, 1), dtype=np.float16),
+        ct.TensorType(name="lora", shape=(1, 3 * cd.D, 1, 1), dtype=np.float16),
+        ct.TensorType(name="ctx", shape=(1, cd.CTX, 1, cd.TCTX), dtype=np.float16),
+        ct.TensorType(name="cos", shape=(1, cd.DH // 2, 1, s), dtype=np.float16),
+        ct.TensorType(name="sin", shape=(1, cd.DH // 2, 1, s), dtype=np.float16),
+    ]
+    lt = []
+    for nm, cin, cout in SLOTS:
+        lt.extend([torch.zeros(1, 1, r, cin), torch.zeros(1, 1, cout, r)])
+        ins.append(ct.TensorType(name=f"la_{nm}", shape=(1, 1, r, cin), dtype=np.float16))
+        ins.append(ct.TensorType(name=f"lb_{nm}", shape=(1, 1, cout, r), dtype=np.float16))
+    with torch.no_grad():
+        tr = torch.jit.trace(mod, (*bt, *lt))
+    prog = ct.convert(tr, inputs=ins, outputs=[ct.TensorType(name="y", dtype=np.float16)], convert_to="milinternal", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16)
+    blk = prog.functions["main"]
+    cops = [op for op in blk.operations if op.op_type == "conv" and max(op.inputs["weight"].val.shape[:2]) >= cd.HID]
+    assert len(cops) == 2
+    if bi not in set(w8a16_blks):
+        with blk:
+            for k, op in enumerate(cops):
+                kind = "fc1" if k == 0 else "fc2"
+                sc = [ScopeInfo(source=a, data=b) for a, b in op.scopes.items() if a != ScopeSource.COREMLTOOLS_GRAPH_PASS]
+                with mb.scope(*sc):
+                    zp = mb.const(val=np.int8(0), before_op=op)
+                    si = mb.const(val=np.float16(scales[f"{bi}_{kind}_in"]), before_op=op)
+                    so = mb.const(val=np.float16(scales[f"{bi}_{kind}_out"]), before_op=op)
+                    dqx = mb.dequantize(input=mb.quantize(input=op.x, scale=si, zero_point=zp, output_dtype="int8", before_op=op), scale=si, zero_point=zp, before_op=op)
+                    kw = {a: b for a, b in op.inputs.items() if b is not None}; kw["x"] = dqx
+                    dqy = mb.dequantize(input=mb.quantize(input=mb.conv(**kw, before_op=op), scale=so, zero_point=zp, output_dtype="int8", before_op=op), scale=so, zero_point=zp, before_op=op)
+                blk.replace_uses_of_var_after_op(anchor_op=op, old_var=op.outputs[0], new_var=dqy, force_replace=True)
+                blk.remove_ops([op])
+    wcfg = cto.coreml.OptimizationConfig(global_config=None, op_type_configs={"conv": cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", granularity="per_channel", weight_threshold=2097152)})
+    m = ct.convert(prog, source="milinternal", convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)
+    nm = f"dit_b{bi:02d}_{bi:02d}.mlpackage"
+    cto.coreml.linear_quantize_weights(m, config=wcfg).save(os.path.join(out_dir, nm))
+    print(f"Saved {nm} s{s} r={r} ({time.time()-t0:.1f}s)", flush=True)
+    del mod, tr, prog, m; gc.collect()
 
 def merge_mf(items, out_path, tmp_dirs):
     if os.path.exists(out_path):
@@ -80,6 +165,8 @@ def export_sh(sd, specs, k_res, out_dir):
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--specs", default="1024:256,2304:256,3072:128,4096:128")
+ap.add_argument("--qt-ca", type=int, default=512)
+ap.add_argument("--lora-rank", type=int, default=32)
 ap.add_argument("--k-res", type=float, default=16.0)
 ap.add_argument("--w8a16-blks", default="10,11,12,19,20,21,22,27")
 ap.add_argument("--t5-tok", default="")
@@ -96,15 +183,16 @@ if args.mode == "meta":
     specs = [(int(a), int(b)) for a, b in (tok.split(":") for tok in args.specs.split(","))]
     for s, qt in specs:
         assert s % qt == 0, (s, qt)
-    verify_equiv(sd, args.k_res)
+    verify_equiv(sd, args.k_res, args.lora_rank, args.qt_ca)
     scales, _, _ = cd.calibrate_real(sd, args.t5_tok, 32, 32, args.k_res, 0.0)
     w8a16_blks = sorted({int(x) for x in args.w8a16_blks.split(",") if x.strip()})
-    meta = {"format": "mf", "buckets": [s for s, _ in specs], "qt": {str(s): qt for s, qt in specs}, "chunk": 1, "k_res": args.k_res, "sq_alpha": 0.0, "w8a16_blks": w8a16_blks, "scales": scales}
+    meta = {"format": "mf", "buckets": [s for s, _ in specs], "qt": {str(s): qt for s, qt in specs}, "qt_ca": args.qt_ca, "lora_rank": args.lora_rank, "chunk": 1, "k_res": args.k_res, "sq_alpha": 0.0, "w8a16_blks": w8a16_blks, "scales": scales}
     json.dump(meta, open(os.path.join(args.out_dir, "dit_meta.json"), "w"))
     export_sh(sd, specs, args.k_res, args.out_dir)
 else:
     meta = json.load(open(args.meta_in))
     specs = [(int(s), int(meta["qt"][str(s)])) for s in meta["buckets"]]
+    qt_ca, lora_r = int(meta.get("qt_ca", 512)), int(meta.get("lora_rank", 0))
     scales, k_res, w8a16_blks = meta["scales"], float(meta["k_res"]), [int(x) for x in meta.get("w8a16_blks", [])]
     for bi in range(args.start, min(28, args.end)):
         t0 = time.time()
@@ -112,7 +200,10 @@ else:
         for s, qt in specs:
             td = os.path.join(args.out_dir, f"_t_b{bi:02d}_{s}")
             os.makedirs(td, exist_ok=True)
-            cd.export_chunk(sd, [bi], scales, td, s, qt, k_res, None, None, w8a16_blks)
+            if lora_r > 0:
+                export_lora_blk(sd, bi, scales, td, s, qt, qt_ca, k_res, w8a16_blks, lora_r)
+            else:
+                cd.export_chunk(sd, [bi], scales, td, s, qt, k_res, None, None, w8a16_blks, qt_ca=qt_ca)
             items.append((f"s{s}", os.path.join(td, f"dit_b{bi:02d}_{bi:02d}.mlpackage"))); tds.append(td)
         merge_mf(items, os.path.join(args.out_dir, f"dit_b{bi:02d}_{bi:02d}.mlpackage"), tds)
         print(f"Block {bi:02d} MF DONE in {time.time()-t0:.1f}s", flush=True)

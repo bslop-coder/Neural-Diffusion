@@ -6,6 +6,10 @@ on:
       specs:
         description: "S:qt pairs"
         default: "1024:256,2304:256,3072:128,4096:128"
+      qt_ca:
+        default: "512"
+      lora_rank:
+        default: "32"
       k_res:
         default: "16.0"
       w8a16_blks:
@@ -24,7 +28,7 @@ jobs:
           pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub "tokenizers<1.0"
           curl -fsSL -o t5_tokenizer.json https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/comfy/text_encoders/t5_tokenizer/tokenizer.json
           mkdir -p build/anima_mf
-          python3 Scripts/convert_dit_mf.py --mode meta --specs "${{ inputs.specs || '1024:256,2304:256,3072:128,4096:128' }}" --k-res "${{ inputs.k_res || '16.0' }}" --w8a16-blks "${{ inputs.w8a16_blks || '10,11,12,19,20,21,22,27' }}" --t5-tok t5_tokenizer.json --out-dir build/anima_mf
+          python3 Scripts/convert_dit_mf.py --mode meta --specs "${{ inputs.specs || '1024:256,2304:256,3072:128,4096:128' }}" --qt-ca "${{ inputs.qt_ca || '512' }}" --lora-rank "${{ inputs.lora_rank || '32' }}" --k-res "${{ inputs.k_res || '16.0' }}" --w8a16-blks "${{ inputs.w8a16_blks || '10,11,12,19,20,21,22,27' }}" --t5-tok t5_tokenizer.json --out-dir build/anima_mf
           cd build/anima_mf
           zip -qry ../meta.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage
           ls -lh ../meta.zip
@@ -32,7 +36,7 @@ jobs:
         with:
           name: animamf-tmp-meta
           path: build/meta.zip
-          retention-days: 1
+          retention-days: 3
 
   chunks:
     needs: meta
@@ -78,12 +82,12 @@ jobs:
         with:
           name: animamf-tmp-c${{ matrix.s }}
           path: build/c_${{ matrix.s }}.zip
-          retention-days: 1
+          retention-days: 3
 
   pack:
     needs: [meta, chunks]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -91,19 +95,23 @@ jobs:
           path: tmp_dl
           merge-multiple: true
       - run: |
-          mkdir -p build/anima_mf
-          for z in tmp_dl/*.zip; do unzip -q "$z" -d build/anima_mf && rm -f "$z"; done
-          cd build/anima_mf
-          zip -qry anima_mf_p1.zip dit_meta.json dit_stem.mlpackage dit_head.mlpackage dit_b0[0-9]_*.mlpackage dit_b1[0-3]_*.mlpackage
-          zip -qry anima_mf_p2.zip dit_b1[4-9]_*.mlpackage dit_b2[0-7]_*.mlpackage
+          mkdir -p build/src build/out
+          for z in tmp_dl/*.zip; do unzip -q "$z" -d build/src && rm -f "$z"; done
+          cp build/src/dit_meta.json build/out/dit_meta.json
+          for p in build/src/*.mlpackage; do xcrun coremlcompiler compile "$p" build/out --platform ios && rm -rf "$p"; done
+          head -c 24 build/out/dit_b00_00.mlmodelc/model.mil | grep -q "program("
+          du -sh build/out/dit_b00_00.mlmodelc build/out/dit_stem.mlmodelc build/out/dit_head.mlmodelc
+          cd build/out
+          zip -qry anima_mf_c_p1.zip dit_meta.json dit_stem.mlmodelc dit_head.mlmodelc dit_b0[0-9]_*.mlmodelc dit_b1[0-3]_*.mlmodelc
+          zip -qry anima_mf_c_p2.zip dit_b1[4-9]_*.mlmodelc dit_b2[0-7]_*.mlmodelc
           ls -lh *.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: anima-mf-p1
-          path: build/anima_mf/anima_mf_p1.zip
+          name: anima-mf-c-p1
+          path: build/out/anima_mf_c_p1.zip
           retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
-          name: anima-mf-p2
-          path: build/anima_mf/anima_mf_p2.zip
+          name: anima-mf-c-p2
+          path: build/out/anima_mf_c_p2.zip
           retention-days: 30
