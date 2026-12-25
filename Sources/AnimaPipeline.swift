@@ -28,7 +28,7 @@ final class AnimaPipeline {
     private let cacheLock = NSLock()
     private var cachedKey = ""
     private var cachedStem: MLModel?
-    private var cachedBlks: [MLModel] = []
+    private let streamer = BlockStreamer()
     private var cachedHead: MLModel?
     private var cachedPing: (MLMultiArray, MLMultiArray)?
     private var cachedLoRA: LoRABuffer?
@@ -36,7 +36,7 @@ final class AnimaPipeline {
 
     init() {
         memObs = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.clearCache("memWarning")
+            self?.streamer.handleMemoryWarning(persist: true)
         }
     }
 
@@ -45,10 +45,10 @@ final class AnimaPipeline {
     func clearCache(_ reason: String = "manual") {
         cacheLock.lock()
         let had = !cachedKey.isEmpty
-        cachedKey = ""; cachedStem = nil; cachedBlks = []; cachedHead = nil; cachedPing = nil
+        cachedKey = ""; cachedStem = nil; cachedHead = nil; cachedPing = nil
         if reason != "switch" { cachedLoRA = nil }
         cacheLock.unlock()
-        if had { NaKliLog.write("CACHE clear (\(reason)) free=\(Int(availMB())) fp=\(Int(footprintMB()))") }
+        streamer.clear(reason)
     }
 
     private func thermStr() -> String {
@@ -239,34 +239,54 @@ final class AnimaPipeline {
         return out
     }
 
-    private func runOnePass(xLat: MLMultiArray, tSin: MLMultiArray, ctx: MLMultiArray, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, blks: [MLModel], head: MLModel, ping: (MLMultiArray, MLMultiArray), lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer? = nil) throws -> ([Float], Double) {
+    private func runStep(xLat: MLMultiArray, tSin: MLMultiArray, ctxC: MLMultiArray, ctxU: MLMultiArray?, cfg: Float, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, head: MLModel, pingC: (MLMultiArray, MLMultiArray), pingU: (MLMultiArray, MLMultiArray)?, totalBlks: Int, lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer?) throws -> ([Float], Double) {
         let sKey = isMF ? "patches" : "x_lat"
         let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: [sKey: xLat, "t_sin": tSin]))
-        guard var h = sOut.featureValue(for: "x")?.multiArrayValue,
+        guard var hC = sOut.featureValue(for: "x")?.multiArrayValue,
               let emb = sOut.featureValue(for: "emb")?.multiArrayValue,
               let lora = sOut.featureValue(for: "lora")?.multiArrayValue else { throw err("Bad stem outputs") }
-        let opts = MLPredictionOptions()
-        for (bi, bm) in blks.enumerated() {
-            let ob = (bi & 1) == 0 ? ping.0 : ping.1
-            opts.outputBackings = ["y": ob]
-            try autoreleasepool {
-                var dict: [String: Any] = ["x": h, "emb": emb, "lora": lora, "ctx": ctx, "cos": cos3, "sin": sin3]
-                if let lb = loraBuf {
-                    for (sn, _, _) in LoRAInfo.slots {
-                        let (ta, tb) = lb.tensors(block: bi, slot: sn)
-                        dict["la_\(sn)"] = ta; dict["lb_\(sn)"] = tb
+        var hU = hC
+        let paired = ctxU != nil && pingU != nil
+        let optsC = MLPredictionOptions(), optsU = MLPredictionOptions()
+        for bi in 0..<totalBlks {
+            let obC = (bi & 1) == 0 ? pingC.0 : pingC.1
+            optsC.outputBackings = ["y": obC]
+            var obU: MLMultiArray? = nil
+            if paired { obU = (bi & 1) == 0 ? pingU!.0 : pingU!.1; optsU.outputBackings = ["y": obU!] }
+            try streamer.withBlock(bi) { bm in
+                try autoreleasepool {
+                    var dC: [String: Any] = ["x": hC, "emb": emb, "lora": lora, "ctx": ctxC, "cos": cos3, "sin": sin3]
+                    if let lb = loraBuf {
+                        for (sn, _, _) in LoRAInfo.slots {
+                            let (ta, tb) = lb.tensors(block: bi, slot: sn)
+                            dC["la_\(sn)"] = ta; dC["lb_\(sn)"] = tb
+                        }
+                    }
+                    _ = try bm.prediction(from: MLDictionaryFeatureProvider(dictionary: dC), options: optsC)
+                    if paired {
+                        var dU = dC; dU["x"] = hU; dU["ctx"] = ctxU!
+                        _ = try bm.prediction(from: MLDictionaryFeatureProvider(dictionary: dU), options: optsU)
                     }
                 }
-                let inp = try MLDictionaryFeatureProvider(dictionary: dict)
-                _ = try bm.prediction(from: inp, options: opts)
             }
-            h = ob
+            hC = obC
+            if let u = obU { hU = u }
         }
-        let hOut = try head.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": h, "emb": emb, "lora": lora]))
-        guard let v = hOut.featureValue(for: isMF ? "patches" : "v_pred")?.multiArrayValue else { throw err("Bad head output") }
+        let oKey = isMF ? "patches" : "v_pred"
+        let hOutC = try head.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": hC, "emb": emb, "lora": lora]))
+        guard let vC = hOutC.featureValue(for: oKey)?.multiArrayValue else { throw err("Bad head output") }
+        var cpu = 0.0
         let tc0 = CFAbsoluteTimeGetCurrent()
-        let out = isMF ? unpatchifyToFloats(v, lh: lh, lw: lw) : copyFP16ToFloats(v, h: lh, w: lw)
-        return (out, CFAbsoluteTimeGetCurrent() - tc0)
+        let fC = isMF ? unpatchifyToFloats(vC, lh: lh, lw: lw) : copyFP16ToFloats(vC, h: lh, w: lw)
+        cpu += CFAbsoluteTimeGetCurrent() - tc0
+        if !paired { return (fC, cpu) }
+        let hOutU = try head.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": hU, "emb": emb, "lora": lora]))
+        guard let vU = hOutU.featureValue(for: oKey)?.multiArrayValue else { throw err("Bad head output") }
+        let tc1 = CFAbsoluteTimeGetCurrent()
+        let fU = isMF ? unpatchifyToFloats(vU, lh: lh, lw: lw) : copyFP16ToFloats(vU, h: lh, w: lw)
+        let fOut = zip(fU, fC).map { $0 + cfg * ($1 - $0) }
+        cpu += CFAbsoluteTimeGetCurrent() - tc1
+        return (fOut, cpu)
     }
 
     private func tileOffsets(total: Int, tile: Int, step: Int) -> [Int] {
@@ -399,32 +419,33 @@ final class AnimaPipeline {
             var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
             let sigmas = (0...req.steps).map { i -> Float in let u = Float(req.steps - i) / Float(req.steps); return (req.shift * u) / (1.0 + (req.shift - 1.0) * u) }
             let cacheKey = useMF ? "AnimaMF:\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
-            var stem: MLModel, blks: [MLModel], head: MLModel, ping: (MLMultiArray, MLMultiArray)
+            let defMax = (useMF && seqLen >= 4096) ? min(20, chunks.count) : chunks.count
+            var stem: MLModel, head: MLModel, ping: (MLMultiArray, MLMultiArray)
             let tL0 = CFAbsoluteTimeGetCurrent()
             cacheLock.lock()
-            let hit = cachedKey == cacheKey && cachedStem != nil && cachedHead != nil && cachedPing != nil && cachedBlks.count == chunks.count
-            if hit { stem = cachedStem!; blks = cachedBlks; head = cachedHead!; ping = cachedPing!; cacheLock.unlock() }
+            let shHit = cachedKey == cacheKey && cachedStem != nil && cachedHead != nil && cachedPing != nil
+            if shHit { stem = cachedStem!; head = cachedHead!; ping = cachedPing!; cacheLock.unlock() }
             else {
                 cacheLock.unlock(); clearCache("switch")
                 onStatus("Loading \(bucket) stem...")
                 stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
-                var loaded: [MLModel] = []; loaded.reserveCapacity(chunks.count)
-                for (idx, nm) in chunks.enumerated() {
-                    if isCancelled() { throw err("Cancelled") }
-                    onStatus("Loading \(idx + 1)/\(chunks.count) (\(nm))...")
-                    loaded.append(try loadModel(stem: nm, assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus))
-                }
                 onStatus("Loading \(bucket) head...")
                 head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
                 let aPB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
                 let bPB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
                 ping = (MLMultiArray(pixelBuffer: aPB, shape: shapeNS([1, 2048, 1, seqLen])), MLMultiArray(pixelBuffer: bPB, shape: shapeNS([1, 2048, 1, seqLen])))
-                blks = loaded
-                cacheLock.lock(); cachedKey = cacheKey; cachedStem = stem; cachedBlks = blks; cachedHead = head; cachedPing = ping; cacheLock.unlock()
+                cacheLock.lock(); cachedKey = cacheKey; cachedStem = stem; cachedHead = head; cachedPing = ping; cacheLock.unlock()
             }
-            let tLoad = hit ? 0.0 : (CFAbsoluteTimeGetCurrent() - tL0)
+            let stRes = try streamer.prepare(key: cacheKey, names: chunks, assets: ditAssets, cacheBucket: bucket, functionName: mfFn, defaultMax: defMax, isCancelled: isCancelled, onStatus: onStatus)
+            let tLoad = (shHit && stRes.hit) ? 0.0 : (CFAbsoluteTimeGetCurrent() - tL0)
             let (lf, lp) = sampleMem(&minFree, &peakFP)
-            NaKliLog.write(String(format: "LOAD %.2fs hit=%d chunks=%d free=%d fp=%d %@", tLoad, hit ? 1 : 0, chunks.count, Int(lf), Int(lp), thermStr()))
+            NaKliLog.write(String(format: "LOAD %.2fs hit=%d max=%d pin=%d/%d free=%d fp=%d %@", tLoad, (shHit && stRes.hit) ? 1 : 0, stRes.maxRes, stRes.pinned, chunks.count, Int(lf), Int(lp), thermStr()))
+            var pingU: (MLMultiArray, MLMultiArray)? = nil
+            if useCFG {
+                let uA = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+                let uB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+                pingU = (MLMultiArray(pixelBuffer: uA, shape: shapeNS([1, 2048, 1, seqLen])), MLMultiArray(pixelBuffer: uB, shape: shapeNS([1, 2048, 1, seqLen])))
+            }
             let mMeta: (buckets: [Int], loraRank: Int, kRes: Float) = useMF ? AnimaAssets.mfMeta(in: mfAssets) : ([], 0, 16.0)
             var loraBuf: LoRABuffer? = nil
             if mMeta.loraRank > 0 {
@@ -449,18 +470,14 @@ final class AnimaPipeline {
                     let tc0 = CFAbsoluteTimeGetCurrent()
                     let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                     let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
-                    let (vCond, c1) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.prompt]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf); sCPU += c1
-                    let vFin: [Float]
-                    if useCFG {
-                        let (vUnc, c2) = try runOnePass(xLat: xLat, tSin: tSin, ctx: ctxMap[req.negative]!, cos3: cos3, sin3: sin3, stem: stem, blks: blks, head: head, ping: ping, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf); sCPU += c2
-                        let tc1 = CFAbsoluteTimeGetCurrent(); vFin = zip(vUnc, vCond).map { $0 + req.cfg * ($1 - $0) }; sCPU += CFAbsoluteTimeGetCurrent() - tc1
-                    } else { vFin = vCond }
+                    streamer.beginPass()
+                    let (vFin, c1) = try runStep(xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, totalBlks: chunks.count, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf); sCPU += c1
                     let tc2 = CFAbsoluteTimeGetCurrent(); let dt = sigmas[i + 1] - sigmas[i]
                     for j in 0..<lat.count { lat[j] += dt * vFin[j] }; sCPU += CFAbsoluteTimeGetCurrent() - tc2
                 }
                 tCPU += sCPU
                 let (sf, sp) = sampleMem(&minFree, &peakFP)
-                NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms free=%d fp=%d %@", i + 1, req.steps, (CFAbsoluteTimeGetCurrent() - ts0) * 1000.0, sCPU * 1000.0, Int(sf), Int(sp), thermStr()))
+                let ps = streamer.passStats(); let ov = ps.loadSec > 0 ? Int(max(0, min(100, (1.0 - ps.waitSec / ps.loadSec) * 100.0))) : 0; let sTag = ps.streamed > 0 ? String(format: " sl=%.2fs sw=%.2fs ov=%d%%", ps.loadSec, ps.waitSec, ov) : ""; NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms%@ free=%d fp=%d %@", i + 1, req.steps, (CFAbsoluteTimeGetCurrent() - ts0) * 1000.0, sCPU * 1000.0, sTag, Int(sf), Int(sp), thermStr()))
             }
             let tRun = CFAbsoluteTimeGetCurrent() - tR0
             if isCancelled() { throw err("Cancelled") }
