@@ -1,0 +1,61 @@
+name: Diag Bench (s2304 + chunk + s6144)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: s2304_q256_c512, s: 2304, qt: 256, qca: 512, c: 1, l: 1 }
+          - { name: s2304_q128_c256, s: 2304, qt: 128, qca: 256, c: 1, l: 1 }
+          - { name: s2304_q128_c512, s: 2304, qt: 128, qca: 512, c: 1, l: 1 }
+          - { name: s4096_c1_nolora, s: 4096, qt: 128, qca: 512, c: 1, l: 0 }
+          - { name: s4096_c1_lora,   s: 4096, qt: 128, qca: 512, c: 1, l: 1 }
+          - { name: s4096_c2_lora,   s: 4096, qt: 128, qca: 512, c: 2, l: 1 }
+          - { name: s4096_c4_lora,   s: 4096, qt: 128, qca: 512, c: 4, l: 1 }
+          - { name: s6144_c1_lora,   s: 6144, qt: 128, qca: 512, c: 1, l: 1 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt safetensors huggingface_hub
+          python3 Scripts/export_diag_bench.py --name ${{ matrix.name }} --s ${{ matrix.s }} --qt ${{ matrix.qt }} --qt-ca ${{ matrix.qca }} --chunk ${{ matrix.c }} --lora ${{ matrix.l }} --out-dir build/diag
+          rm -rf ~/.cache/huggingface
+          cd build/diag
+          zip -qry ../${{ matrix.name }}.zip ${{ matrix.name }}.mlpackage
+          ls -lh ../${{ matrix.name }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diag-tmp-${{ matrix.name }}
+          path: build/${{ matrix.name }}.zip
+          retention-days: 3
+
+  pack:
+    if: always()
+    needs: export
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: diag-tmp-*
+          path: tmp_dl
+          merge-multiple: true
+      - run: |
+          mkdir -p out
+          for z in tmp_dl/*.zip; do unzip -q "$z" -d out && rm -f "$z"; done
+          cd out && ls -la
+          zip -qry ../diag_bench.zip *.mlpackage
+          ls -lh ../diag_bench.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: diag-bench
+          path: diag_bench.zip
+          retention-days: 14
