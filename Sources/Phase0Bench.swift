@@ -470,3 +470,179 @@ func runLoRABlk(url: URL, fn: String, s: Int, ctxLen: Int = 512, r: Int = 32) th
     return String(format: "%@ load=%.1fms blk=%.2fms 28blk=%.2fs/st 8st=%.1fs zMean=%.4f lMean=%.4f nan=%d inf=%d",
                   fn, loadMs, avgMs, avgMs * 28.0 / 1000.0, avgMs * 28.0 * 8.0 / 1000.0, zSt.meanAbs, st.meanAbs, st.nan, st.inf)
 }
+
+private let nakliHostPort = mach_host_self()
+
+struct SysMem {
+    let freeMB: Double
+    let activeMB: Double
+    let inactiveMB: Double
+    let wireMB: Double
+    let compMB: Double
+    var usedMB: Double { activeMB + wireMB + compMB }
+    var text: String {
+        String(format: "sysU=%.0f(w=%.0f c=%.0f) sysF=%.0f fp=%.0f appF=%.0f",
+               usedMB, wireMB, compMB, freeMB, footprintMB(), availMB())
+    }
+}
+
+func sysMem() -> SysMem {
+    var st = vm_statistics64()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    let kr = withUnsafeMutablePointer(to: &st) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            host_statistics64(nakliHostPort, HOST_VM_INFO64, $0, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else {
+        return SysMem(freeMB: -1, activeMB: -1, inactiveMB: -1, wireMB: -1, compMB: -1)
+    }
+    var ps: vm_size_t = 0
+    host_page_size(nakliHostPort, &ps)
+    let mb = Double(ps) / 1_048_576.0
+    return SysMem(
+        freeMB: Double(st.free_count + st.speculative_count) * mb,
+        activeMB: Double(st.active_count) * mb,
+        inactiveMB: Double(st.inactive_count) * mb,
+        wireMB: Double(st.wire_count) * mb,
+        compMB: Double(st.compressor_page_count) * mb
+    )
+}
+
+final class MemPressure {
+    private var src: DispatchSourceMemoryPressure?
+    private let lock = NSLock()
+    private var level = "Norm"
+    var current: String { lock.lock(); defer { lock.unlock() }; return level }
+    var isElevated: Bool { current != "Norm" }
+    init() {
+        let s = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: DispatchQueue.global(qos: .utility))
+        s.setEventHandler { [weak self] in
+            guard let self, let s = self.src else { return }
+            let ev = s.data
+            let next = ev.contains(.critical) ? "Crit" : (ev.contains(.warning) ? "Warn" : "Norm")
+            self.lock.lock(); self.level = next; self.lock.unlock()
+            NaKliLog.write("PRESSURE \(next) \(sysMem().text)")
+        }
+        s.resume()
+        self.src = s
+    }
+    deinit { src?.cancel() }
+}
+
+func makeDiagIO(s: Int, chunk: Int, hasLoRA: Bool, ctxLen: Int = 512, r: Int = 32) throws -> (inp: MLDictionaryFeatureProvider, opts: MLPredictionOptions, yPB: CVPixelBuffer) {
+    let xPB = try makePixelBuffer(width: s, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let yPB = try makePixelBuffer(width: s, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
+    let ctxPB = try makePixelBuffer(width: ctxLen, height: 1024, format: kCVPixelFormatType_OneComponent16Half)
+    let cosPB = try makePixelBuffer(width: s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    let sinPB = try makePixelBuffer(width: s, height: 64, format: kCVPixelFormatType_OneComponent16Half)
+    fillHalf(xPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
+    fillHalf(ctxPB) { Float16(Float(($0 & 63) - 32) * 0.02) }
+    fillHalf(cosPB) { _ in Float16(1.0) }
+    fillHalf(sinPB) { _ in Float16(0.0) }
+    let emb = try MLMultiArray(shape: shapeNS([1, 2048, 1, 1]), dataType: .float16)
+    let ep = emb.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<2048 { ep[i] = Float16(Float((i & 31) - 16) * 0.02) }
+    let lora = try MLMultiArray(shape: shapeNS([1, 6144, 1, 1]), dataType: .float16)
+    let lp = lora.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<6144 { lp[i] = Float16(Float((i & 31) - 16) * 0.01) }
+    var dict: [String: Any] = [
+        "x": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, 2048, 1, s]))),
+        "emb": MLFeatureValue(multiArray: emb),
+        "lora": MLFeatureValue(multiArray: lora),
+        "ctx": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: ctxPB, shape: shapeNS([1, 1024, 1, ctxLen]))),
+        "cos": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: cosPB, shape: shapeNS([1, 64, 1, s]))),
+        "sin": MLFeatureValue(multiArray: MLMultiArray(pixelBuffer: sinPB, shape: shapeNS([1, 64, 1, s]))),
+    ]
+    if hasLoRA {
+        var za: [String: MLMultiArray] = [:], zb: [String: MLMultiArray] = [:]
+        for (nm, cin, cout) in LoRAInfo.slots {
+            let a = try MLMultiArray(shape: shapeNS([1, 1, r, cin]), dataType: .float16)
+            let b = try MLMultiArray(shape: shapeNS([1, 1, cout, r]), dataType: .float16)
+            memset(a.dataPointer, 0, r * cin * 2); memset(b.dataPointer, 0, cout * r * 2)
+            za[nm] = a; zb[nm] = b
+        }
+        for k in 0..<chunk {
+            for (nm, _, _) in LoRAInfo.slots {
+                dict["la_b\(k)_\(nm)"] = MLFeatureValue(multiArray: za[nm]!)
+                dict["lb_b\(k)_\(nm)"] = MLFeatureValue(multiArray: zb[nm]!)
+            }
+        }
+    }
+    let opts = MLPredictionOptions()
+    opts.outputBackings = ["y": MLMultiArray(pixelBuffer: yPB, shape: shapeNS([1, 2048, 1, s]))]
+    return (try MLDictionaryFeatureProvider(dictionary: dict), opts, yPB)
+}
+
+func runDiagPkg(url: URL, name: String, s: Int, chunk: Int, hasLoRA: Bool) throws -> String {
+    let m0 = sysMem()
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .cpuAndNeuralEngine
+    let tl0 = CFAbsoluteTimeGetCurrent()
+    let model = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tl0) * 1000.0
+    let m1 = sysMem()
+    let io = try makeDiagIO(s: s, chunk: chunk, hasLoRA: hasLoRA)
+    let tf0 = CFAbsoluteTimeGetCurrent()
+    _ = try model.prediction(from: io.inp, options: io.opts)
+    let firstMs = (CFAbsoluteTimeGetCurrent() - tf0) * 1000.0
+    let m2 = sysMem()
+    _ = try model.prediction(from: io.inp, options: io.opts)
+    var times: [Double] = []
+    for _ in 0..<5 {
+        let ts = CFAbsoluteTimeGetCurrent()
+        _ = try model.prediction(from: io.inp, options: io.opts)
+        times.append(CFAbsoluteTimeGetCurrent() - ts)
+    }
+    let avgMs = (times.reduce(0, +) / Double(times.count)) * 1000.0
+    let blkMs = avgMs / Double(chunk)
+    let st = inspectHalf(io.yPB)
+    return String(format: "%@ load=%.0fms(%.0f/b) p1=%.0fms blk=%.2fms 8st=%.1fs | dLoad=%.0f(w%.0f) dExec=%.0f(w%.0f) | nan=%d inf=%d mean=%.4f",
+                  name, loadMs, loadMs / Double(chunk), firstMs, blkMs, blkMs * 28.0 * 8.0 / 1000.0,
+                  m1.usedMB - m0.usedMB, m1.wireMB - m0.wireMB, m2.usedMB - m1.usedMB, m2.wireMB - m1.wireMB,
+                  st.nan, st.inf, st.meanAbs)
+}
+
+func runMemProbe(url: URL, name: String, s: Int, chunk: Int, hasLoRA: Bool, maxModels: Int, log: @escaping (String) -> Void) {
+    let mp = MemPressure()
+    let m0 = sysMem()
+    log("BASE \(name) \(m0.text) p=\(mp.current)")
+    let io: (inp: MLDictionaryFeatureProvider, opts: MLPredictionOptions, yPB: CVPixelBuffer)
+    do { io = try makeDiagIO(s: s, chunk: chunk, hasLoRA: hasLoRA) }
+    catch { log("ERR io: \(error.localizedDescription)"); return }
+    var models: [MLModel] = []
+    var loadMsSum = 0.0
+    for i in 1...maxModels {
+        if mp.isElevated { log("STOP pressure=\(mp.current) at n=\(i - 1)"); break }
+        let pre = sysMem()
+        if pre.freeMB > 0 && pre.freeMB < 300 && pre.compMB > 2500 {
+            log("STOP lowSysF n=\(i - 1) \(pre.text)"); break
+        }
+        let cfg = MLModelConfiguration()
+        cfg.computeUnits = .cpuAndNeuralEngine
+        do {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let m = try MLModel(contentsOf: url, configuration: cfg)
+            let lm = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            loadMsSum += lm
+            models.append(m)
+            _ = try m.prediction(from: io.inp, options: io.opts)
+            let post = sysMem()
+            let blk = i * chunk
+            let perB = (post.usedMB - m0.usedMB) / Double(blk)
+            if i == 1 || i == 2 || i % 4 == 0 || blk >= 20 || mp.isElevated {
+                log(String(format: "n=%d(%db) lm=%.0fms dU=%+.0f(%.0f/b) dW=%+.0f dC=%+.0f %@ p=%@",
+                           i, blk, lm, post.usedMB - m0.usedMB, perB, post.wireMB - m0.wireMB,
+                           post.compMB - m0.compMB, post.text, mp.current))
+            }
+        } catch {
+            log("STOP err n=\(i): \(error.localizedDescription)"); break
+        }
+    }
+    let cnt = models.count
+    models.removeAll()
+    usleep(300_000)
+    let end = sysMem()
+    let avgLM = cnt > 0 ? loadMsSum / Double(cnt) : 0
+    log(String(format: "DONE %@ loaded=%d(%db) avgLoad=%.0fms(%.0f/b) end %@", name, cnt, cnt * chunk, avgLM, avgLM / Double(chunk), end.text))
+}

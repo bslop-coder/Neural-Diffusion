@@ -7,10 +7,12 @@ final class BenchVM: ObservableObject {
     @Published var log = ""
     @Published var running = false
     @Published var memMB = availMB()
+    @Published var sysTxt = sysMem().text
 
     func add(_ s: String) {
         log += (log.isEmpty ? "" : "\n") + s
         memMB = availMB()
+        sysTxt = sysMem().text
     }
 
     func start() {
@@ -111,6 +113,84 @@ final class BenchVM: ObservableObject {
         }
         await MainActor.run { self.add("\nDONE") }
     }
+
+    func clearStreamPrefs() {
+        let d = UserDefaults.standard
+        for k in d.dictionaryRepresentation().keys where k.hasPrefix("nakli.stream.") { d.removeObject(forKey: k) }
+        add("Cleared nakli.stream.* prefs")
+    }
+
+    nonisolated private func diagURL(_ name: String) async throws -> (URL, Double, Double)? {
+        let fm = FileManager.default
+        let pkg = fm.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("NaKliBench/\(name).mlpackage", isDirectory: true)
+        guard fm.fileExists(atPath: pkg.path) else { return nil }
+        let pMB = dirMB(pkg)
+        let cDir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("NaKliCompiled/Diag", isDirectory: true)
+        let dst = cDir.appendingPathComponent("\(name).mlmodelc", isDirectory: true)
+        let st = (try? pkg.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantFuture
+        let dt = (try? dst.appendingPathComponent("model.mil").resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        var cMs = 0.0
+        if !fm.fileExists(atPath: dst.path) || st > dt {
+            try fm.createDirectory(at: cDir, withIntermediateDirectories: true)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let tmp = try await MLModel.compileModel(at: pkg)
+            cMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.moveItem(at: tmp, to: dst)
+        }
+        return (dst, pMB, cMs)
+    }
+
+    func startDiag(_ memOnly: Bool) {
+        guard !running else { return }
+        running = true; UIApplication.shared.isIdleTimerDisabled = true; log = ""
+        add("\(memOnly ? "MemProbe" : "Diag") | iOS \(ProcessInfo.processInfo.operatingSystemVersionString) | \(sysMem().text)")
+        Task.detached(priority: .userInitiated) {
+            defer { Task { @MainActor in self.running = false; UIApplication.shared.isIdleTimerDisabled = false } }
+            let specs: [(String, Int, Int, Bool)] = memOnly ? [
+                ("s4096_c1_nolora", 4096, 1, false),
+                ("s4096_c1_lora", 4096, 1, true),
+                ("s4096_c2_lora", 4096, 2, true),
+                ("s4096_c4_lora", 4096, 4, true),
+            ] : [
+                ("s2304_q256_c512", 2304, 1, true),
+                ("s2304_q128_c256", 2304, 1, true),
+                ("s2304_q128_c512", 2304, 1, true),
+                ("s4096_c1_nolora", 4096, 1, false),
+                ("s4096_c1_lora", 4096, 1, true),
+                ("s4096_c2_lora", 4096, 2, true),
+                ("s4096_c4_lora", 4096, 4, true),
+                ("s6144_c1_lora", 6144, 1, true),
+            ]
+            for (nm, sq, ch, hl) in specs {
+                await MainActor.run { self.add("\n[\(nm)]") }
+                do {
+                    guard let (u, pMB, cMs) = try await self.diagURL(nm) else {
+                        await MainActor.run { self.add("SKIP (missing)") }; continue
+                    }
+                    if memOnly {
+                        let maxM = max(1, 28 / ch)
+                        runMemProbe(url: u, name: nm, s: sq, chunk: ch, hasLoRA: hl, maxModels: maxM) { line in
+                            NaKliLog.write("MP \(line)")
+                            Task { @MainActor in self.add(line) }
+                        }
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    } else {
+                        let plan = try await auditComputePlan(url: u, computeUnits: .cpuAndNeuralEngine)
+                        await MainActor.run { self.add(String(format: "pkg=%.1fMB comp=%.0fms | %@", pMB, cMs, plan)) }
+                        NaKliLog.write("DIAG \(nm) \(plan)")
+                        if plan.contains("Plan 0/") { continue }
+                        let res = try autoreleasepool { try runDiagPkg(url: u, name: nm, s: sq, chunk: ch, hasLoRA: hl) }
+                        NaKliLog.write("DIAG \(res)")
+                        await MainActor.run { self.add(res); self.add("post \(sysMem().text)") }
+                    }
+                } catch {
+                    await MainActor.run { self.add("ERR: \(error.localizedDescription)") }
+                }
+            }
+            await MainActor.run { self.add("\nDONE") }
+        }
+    }
 }
 
 struct ContentView: View {
@@ -123,13 +203,19 @@ struct ContentView: View {
                 Spacer()
                 Text(String(format: "Avail %.0f MB", vm.memMB)).font(.caption).foregroundStyle(.secondary)
             }
-            HStack(spacing: 10) {
+            Text(vm.sysTxt).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
                 Button(vm.running ? "..." : "Bench") { vm.start() }.buttonStyle(.borderedProminent).disabled(vm.running)
                 Button("MF") { vm.startMF("mf_b00") }.buttonStyle(.bordered).disabled(vm.running)
                 Button("LoRA") { vm.startMF("lora_b00") }.buttonStyle(.bordered).disabled(vm.running)
                 Button("Copy") { UIPasteboard.general.string = vm.log }.buttonStyle(.bordered).disabled(vm.log.isEmpty)
                 Button("Clear") { vm.log = "" }.buttonStyle(.bordered).disabled(vm.running || vm.log.isEmpty)
-            }
+            }.controlSize(.small)
+            HStack(spacing: 8) {
+                Button("Diag") { vm.startDiag(false) }.buttonStyle(.borderedProminent).disabled(vm.running)
+                Button("MemProbe") { vm.startDiag(true) }.buttonStyle(.bordered).disabled(vm.running)
+                Button("ClrStream") { vm.clearStreamPrefs() }.buttonStyle(.bordered).disabled(vm.running)
+            }.controlSize(.small)
             ScrollView {
                 Text(vm.log.isEmpty ? "Tap Run Bench to test all 6 ANE fast paths." : vm.log)
                     .font(.system(size: 11, design: .monospaced))
