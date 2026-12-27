@@ -29,8 +29,8 @@ final class BlockStreamer {
     private static func prefKey(_ k: String) -> String { "nakli.stream.\(k)" }
 
     func savedMax(for k: String, fallback: Int) -> Int {
-        let v = UserDefaults.standard.integer(forKey: Self.prefKey(k))
-        return v >= 4 ? min(v, fallback) : fallback
+        UserDefaults.standard.removeObject(forKey: Self.prefKey(k))
+        return fallback
     }
 
     func prepare(key newKey: String, names newNames: [String], assets newAssets: [String: URL],
@@ -158,7 +158,6 @@ final class BlockStreamer {
             let nextMax = max(4, maxResident - 4)
             let nextPin = max(0, nextMax - 2)
             maxResident = nextMax; pinned = nextPin
-            UserDefaults.standard.set(nextMax, forKey: Self.prefKey(curKey))
             for k in Array(slots.keys) where k >= nextPin {
                 if let m = slots.removeValue(forKey: k) { drop.append(m) }
             }
@@ -168,7 +167,7 @@ final class BlockStreamer {
         let nm = maxResident, np = pinned
         lock.unlock()
         if !drop.isEmpty { evictQ.async { _ = drop.count } }
-        if had { NaKliLog.write("STREAM memWarning key=\(curKey) max=\(nm) pin=\(np) free=\(Int(availMB())) fp=\(Int(footprintMB()))") }
+        if had { NaKliLog.write("STREAM memWarning key=\(curKey) max=\(nm) pin=\(np) \(sysMem().text)") }
     }
 
     func clear(_ reason: String) {
