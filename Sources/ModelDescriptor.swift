@@ -13,6 +13,8 @@ struct ModelDescriptor {
     let bucket: String
     let assets: [String: URL]
     let blockNames: [String]
+    let chunkSize: Int
+    let blockRanges: [ClosedRange<Int>]
     let blockBytes: [Int64]
     let functionName: String?
     let seqLen: Int
@@ -43,11 +45,23 @@ struct ModelDescriptor {
         return max(40.0, Double(seqLen) * perTok)
     }
 
+    static func parseRange(_ stem: String, fallback: Int) -> ClosedRange<Int> {
+        if stem.hasPrefix("dit_b") {
+            let parts = stem.dropFirst(5).split(separator: "_")
+            if let s = parts.first.flatMap({ Int($0) }), s >= 0 {
+                let e = parts.count >= 2 ? (Int(parts[1]) ?? s) : s
+                if e >= s && e < 64 { return s...e }
+            }
+        }
+        return fallback...fallback
+    }
+
     static func fromAnima(bucket: String, assets: [String: URL], blockNames: [String], seqLen: Int, isMF: Bool) -> ModelDescriptor {
         var loraRank = 0
         var kRes: Float = 16.0
         var family = "anima"
         var quant = "w8a8_a16"
+        var metaChunk = 1
         var execOverride: Double? = nil
         if let u = assets["dit_meta.json"], let d = try? Data(contentsOf: u),
            let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
@@ -55,6 +69,7 @@ struct ModelDescriptor {
             if let kr = (j["k_res"] as? NSNumber)?.floatValue { kRes = kr }
             if let fam = j["family"] as? String { family = fam }
             if let q = j["quant"] as? String { quant = q }
+            if let ch = (j["chunk"] as? NSNumber)?.intValue, ch > 0 { metaChunk = ch }
             if let em = (j["exec_mb"] as? [String: NSNumber])?[String(seqLen)]?.doubleValue { execOverride = em }
         }
         let sizes = blockNames.map { nm -> Int64 in
@@ -62,11 +77,13 @@ struct ModelDescriptor {
             return 80_000_000
         }
         let fn: String? = isMF ? "s\(seqLen)" : nil
-        let mid = isMF ? "\(family):\(bucket):\(fn!)" : "\(family):\(bucket):\(seqLen)"
+        let ranges = blockNames.enumerated().map { parseRange($0.element, fallback: $0.offset) }
+        let chSize = max(1, ranges.first?.count ?? metaChunk)
+        let mid = isMF ? "\(family):\(bucket):c\(chSize):\(fn!)" : "\(family):\(bucket):c\(chSize):\(seqLen)"
         let execMB = execOverride ?? estimateExecMB(seqLen: seqLen, loraRank: loraRank)
         return ModelDescriptor(
             id: mid, family: family, quant: quant, bucket: bucket, assets: assets,
-            blockNames: blockNames, blockBytes: sizes, functionName: fn,
+            blockNames: blockNames, chunkSize: chSize, blockRanges: ranges, blockBytes: sizes, functionName: fn,
             seqLen: seqLen, execReserveMB: execMB, loraRank: loraRank, kRes: kRes
         )
     }

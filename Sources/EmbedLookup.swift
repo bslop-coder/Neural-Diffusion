@@ -114,6 +114,7 @@ enum AnimaAssets {
         let bases = [root, docs.appendingPathComponent("NaKliModels/\(bucket)", isDirectory: true)]
         var found: [String: URL] = [:]
         for base in bases where fm.fileExists(atPath: base.path) {
+            DownloadVerify.excludeBackup(base)
             guard let en = fm.enumerator(at: base, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
             for case let u as URL in en {
                 let name = u.lastPathComponent

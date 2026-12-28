@@ -239,7 +239,7 @@ final class AnimaPipeline {
         return out
     }
 
-    private func runStep(xLat: MLMultiArray, tSin: MLMultiArray, ctxC: MLMultiArray, ctxU: MLMultiArray?, cfg: Float, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, head: MLModel, pingC: (MLMultiArray, MLMultiArray), pingU: (MLMultiArray, MLMultiArray)?, totalBlks: Int, lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer?, logTop5: Bool = false) throws -> ([Float], Double) {
+    private func runStep(xLat: MLMultiArray, tSin: MLMultiArray, ctxC: MLMultiArray, ctxU: MLMultiArray?, cfg: Float, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, head: MLModel, pingC: (MLMultiArray, MLMultiArray), pingU: (MLMultiArray, MLMultiArray)?, blockRanges: [ClosedRange<Int>], lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer?, logTop5: Bool = false) throws -> ([Float], Double) {
         let sKey = isMF ? "patches" : "x_lat"
         let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: [sKey: xLat, "t_sin": tSin]))
         guard var hC = sOut.featureValue(for: "x")?.multiArrayValue,
@@ -249,19 +249,23 @@ final class AnimaPipeline {
         let paired = ctxU != nil && pingU != nil
         let optsC = MLPredictionOptions(), optsU = MLPredictionOptions()
         var bts: [(Int, Double)] = []
-        for bi in 0..<totalBlks {
+        for (ci, range) in blockRanges.enumerated() {
             let tb0 = CFAbsoluteTimeGetCurrent()
-            let obC = (bi & 1) == 0 ? pingC.0 : pingC.1
+            let obC = (ci & 1) == 0 ? pingC.0 : pingC.1
             optsC.outputBackings = ["y": obC]
             var obU: MLMultiArray? = nil
-            if paired { obU = (bi & 1) == 0 ? pingU!.0 : pingU!.1; optsU.outputBackings = ["y": obU!] }
-            try pool.withBlock(bi) { bm in
+            if paired { obU = (ci & 1) == 0 ? pingU!.0 : pingU!.1; optsU.outputBackings = ["y": obU!] }
+            try pool.withBlock(ci) { bm in
                 try autoreleasepool {
                     var dC: [String: Any] = ["x": hC, "emb": emb, "lora": lora, "ctx": ctxC, "cos": cos3, "sin": sin3]
                     if let lb = loraBuf {
-                        for (sn, _, _) in LoRAInfo.slots {
-                            let (ta, tb) = lb.tensors(block: bi, slot: sn)
-                            dC["la_\(sn)"] = ta; dC["lb_\(sn)"] = tb
+                        let multi = range.count > 1
+                        for (k, bi) in range.enumerated() {
+                            for (sn, _, _) in LoRAInfo.slots {
+                                let (ta, tb) = lb.tensors(block: bi, slot: sn)
+                                if multi { dC["la_b\(k)_\(sn)"] = ta; dC["lb_b\(k)_\(sn)"] = tb }
+                                else { dC["la_\(sn)"] = ta; dC["lb_\(sn)"] = tb }
+                            }
                         }
                     }
                     _ = try bm.prediction(from: MLDictionaryFeatureProvider(dictionary: dC), options: optsC)
@@ -271,7 +275,7 @@ final class AnimaPipeline {
                     }
                 }
             }
-            if logTop5 { bts.append((bi, (CFAbsoluteTimeGetCurrent() - tb0) * 1000.0)) }
+            if logTop5 { bts.append((range.lowerBound, (CFAbsoluteTimeGetCurrent() - tb0) * 1000.0)) }
             hC = obC
             if let u = obU { hU = u }
         }
@@ -425,7 +429,7 @@ final class AnimaPipeline {
             let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
             var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
             let sigmas = (0...req.steps).map { i -> Float in let u = Float(req.steps - i) / Float(req.steps); return (req.shift * u) / (1.0 + (req.shift - 1.0) * u) }
-            let cacheKey = useMF ? "AnimaMF:\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
+            let cacheKey = useMF ? "AnimaMF:c\(desc.chunkSize):\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
             let desc = ModelDescriptor.fromAnima(bucket: bucket, assets: ditAssets, blockNames: chunks, seqLen: seqLen, isMF: useMF)
             var stem: MLModel, head: MLModel, ping: (MLMultiArray, MLMultiArray)
             let tL0 = CFAbsoluteTimeGetCurrent()
@@ -446,7 +450,7 @@ final class AnimaPipeline {
             let stRes = try pool.prepare(desc, isCancelled: isCancelled, onStatus: onStatus)
             let tLoad = (shHit && stRes.hit) ? 0.0 : (CFAbsoluteTimeGetCurrent() - tL0)
             let _ = sampleMem(&minFree, &peakFP)
-            NaKliLog.write(String(format: "LOAD %.2fs hit=%d wm=%d/%d p=%@ %@ %@", tLoad, (shHit && stRes.hit) ? 1 : 0, stRes.wm, stRes.total, pool.pressureLevel, sysMem().text, thermStr()))
+            NaKliLog.write(String(format: "LOAD %.2fs hit=%d c=%d mode=%@ wm=%d/%d p=%@ %@ %@", tLoad, (shHit && stRes.hit) ? 1 : 0, desc.chunkSize, pool.currentMode, stRes.wm, stRes.total, pool.pressureLevel, sysMem().text, thermStr()))
             var pingU: (MLMultiArray, MLMultiArray)? = nil
             if useCFG {
                 let uA = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
@@ -478,7 +482,7 @@ final class AnimaPipeline {
                     let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                     let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
                     pool.beginPass()
-                    let (vFin, c1) = try runStep(xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, totalBlks: chunks.count, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf, logTop5: i == 0); sCPU += c1
+                    let (vFin, c1) = try runStep(xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, blockRanges: desc.blockRanges, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf, logTop5: i == 0); sCPU += c1
                     let tc2 = CFAbsoluteTimeGetCurrent(); let dt = sigmas[i + 1] - sigmas[i]
                     for j in 0..<lat.count { lat[j] += dt * vFin[j] }; sCPU += CFAbsoluteTimeGetCurrent() - tc2
                 }

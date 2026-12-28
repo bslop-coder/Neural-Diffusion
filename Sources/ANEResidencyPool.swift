@@ -26,6 +26,11 @@ final class ANEResidencyPool {
     private var passLoadSec = 0.0
     private var passWaitSec = 0.0
     private var passStreamed = 0
+    private var unwiredSlots = Set<Int>()
+    private var measuring = false
+    private var measureEndIdx = -1
+    private var measureCount = 0
+    private var measureBaseWire = 0.0
 
     var currentID: String { lock.lock(); defer { lock.unlock() }; return desc?.id ?? "" }
     var currentWatermark: Int { lock.lock(); defer { lock.unlock() }; return watermark }
@@ -44,17 +49,24 @@ final class ANEResidencyPool {
 
     private func warmKey(_ d: ModelDescriptor, _ bi: Int) -> String {
         let dir = d.assets["dit_stem"]?.deletingLastPathComponent().path ?? d.bucket
-        return "nakli.c.\(Self.osTag).\(Self.fnv64(dir)).\(d.id).\(bi)"
+        return "nakli.c.\(Self.osTag).\(Self.fnv64(dir)).\(d.id).\(d.blockNames[bi])"
+    }
+
+    private func execKey(_ d: ModelDescriptor) -> String { "nakli.dexec.\(Self.osTag).\(d.id)" }
+
+    private func effectiveExecMB(_ d: ModelDescriptor) -> Double {
+        if let v = UserDefaults.standard.object(forKey: execKey(d)) as? Double, v >= 30.0 && v <= 900.0 { return v }
+        return d.execReserveMB
     }
 
     private func osFloorMB() -> Double { max(1200.0, physTotalMB * 0.16) }
 
-    private func hasBudget(pinnedSoFar: Int, nextMB: Double, execMB: Double, isTail: Bool) -> Bool {
+    private func hasBudget(unwiredCount: Int, nextMB: Double, execMB: Double, isTail: Bool, isLast: Bool) -> Bool {
         if pressure.isElevated { return false }
         let m = sysMem()
         if m.dtAvailMB < 0 { return true }
-        let projExec = (Double(pinnedSoFar) + 1.0) * execMB
-        let rotMB = isTail ? 0.0 : (nextMB + execMB) * 2.0
+        let projExec = (Double(unwiredCount) + 1.0) * execMB
+        let rotMB = isLast ? 0.0 : (isTail ? (nextMB + execMB) : (nextMB + execMB) * 2.0)
         let need = projExec + rotMB
         let wireOK = (m.wireMB + need) < (physTotalMB * 0.70)
         let dtOK = m.dtAvailMB > (need + osFloorMB())
@@ -74,7 +86,7 @@ final class ANEResidencyPool {
         for bi in sorted {
             if !pressure.isElevated && (headroom + freedMB >= reserveMB) { break }
             if let m = slots.removeValue(forKey: bi) {
-                drop.append(m)
+                drop.append(m); unwiredSlots.remove(bi)
                 freedMB += Double(desc?.blockBytes[bi] ?? 80_000_000) / 1_048_576.0
                 if bi < watermark { watermark = bi }
             }
@@ -116,52 +128,60 @@ final class ANEResidencyPool {
             NaKliLog.write(String(format: "WARM %@ b%02d/%d %.0fms %@", d.id, bi + 1, d.blockNames.count, ms, sysMem().text))
         }
         NaKliLog.write(String(format: "WARM DONE %@ %.1fs (%d blk)", d.id, CFAbsoluteTimeGetCurrent() - t0, missing.count))
+        let ts0 = CFAbsoluteTimeGetCurrent(), d0 = sysMem().dtAvailMB; var prev = d0
+        for step in 0..<12 {
+            if isCancelled() { throw NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]) }
+            onStatus("Settling ANE memory...")
+            Thread.sleep(forTimeInterval: 0.5)
+            let cur = sysMem().dtAvailMB
+            if cur < 0 || cur >= physTotalMB * 0.65 || (step >= 2 && cur <= prev + 64.0) { prev = cur; break }
+            prev = cur
+        }
+        NaKliLog.write(String(format: "SETTLE dtA=%.0f->%.0fMB %.1fs", d0, prev, CFAbsoluteTimeGetCurrent() - ts0))
     }
 
     func prepare(_ d: ModelDescriptor, isCancelled: () -> Bool, onStatus: (String) -> Void) throws -> (hit: Bool, loadSec: Double, wm: Int, total: Int) {
         let n = d.blockNames.count
         lock.lock()
         let same = desc?.id == d.id && desc?.blockNames == d.blockNames
-        if same && watermark == n && (0..<n).allSatisfy({ slots[$0] != nil }) {
-            lock.unlock(); return (true, 0.0, watermark, n)
-        }
+        if same && watermark == n && (0..<n).allSatisfy({ slots[$0] != nil }) { lock.unlock(); return (true, 0.0, watermark, n) }
         var oldDrop: [MLModel] = []
-        if !same {
-            oldDrop = Array(slots.values)
-            slots.removeAll(); errors.removeAll(); watermark = 0; desc = d
-        }
+        if !same { oldDrop = Array(slots.values); slots.removeAll(); unwiredSlots.removeAll(); errors.removeAll(); watermark = 0; measuring = false; desc = d }
         let startWm = watermark
+        let missingPinned = same && startWm > 0 ? (0..<startWm).filter { slots[$0] == nil }.count : 0
         lock.unlock()
         if !oldDrop.isEmpty { evictQ.sync { oldDrop.removeAll() } }
         try warmMissing(d, isCancelled: isCancelled, onStatus: onStatus)
-        if same && startWm > 0 && (0..<startWm).allSatisfy({ lock.lock(); defer { lock.unlock() }; return slots[$0] != nil }) {
-            return (true, 0.0, startWm, n)
-        }
-        let t0 = CFAbsoluteTimeGetCurrent()
-        var wm = startWm
-        for bi in startWm..<n {
+        let execMB = effectiveExecMB(d), t0 = CFAbsoluteTimeGetCurrent()
+        var wm = 0, loadedAny = false, stopped = false
+        for bi in 0..<n {
             if isCancelled() { throw NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]) }
-            let bMB = Double(d.blockBytes[bi]) / 1_048_576.0
-            let isTail = bi >= n - 2
-            if !hasBudget(pinnedSoFar: wm, nextMB: bMB, execMB: d.execReserveMB, isTail: isTail) {
-                let md: ANECacheMode = wm > 0 ? .partial : .onDemand
-                lock.lock(); mode = md; lock.unlock()
-                NaKliLog.write(String(format: "BUDGET mode=%@ wm=%d/%d exec=%.0f %@ p=%@", md.rawValue, wm, n, d.execReserveMB, sysMem().text, pressure.current))
-                break
-            }
             lock.lock(); let exists = slots[bi] != nil; lock.unlock()
+            if exists && bi < startWm { wm = bi + 1; continue }
+            let bMB = Double(d.blockBytes[bi]) / 1_048_576.0
+            lock.lock(); let unw = (0..<wm).filter { unwiredSlots.contains($0) }.count; lock.unlock()
+            if !hasBudget(unwiredCount: unw, nextMB: bMB, execMB: execMB, isTail: bi >= n - 2, isLast: bi >= n - 1) {
+                let md: ANECacheMode = wm > 0 ? .partial : .onDemand
+                lock.lock(); mode = md; watermark = wm; lock.unlock()
+                if loadedAny || startWm == 0 || !same || missingPinned > 0 {
+                    NaKliLog.write(String(format: "BUDGET mode=%@ wm=%d/%d exec=%.0f unw=%d %@ p=%@", md.rawValue, wm, n, execMB, unw, sysMem().text, pressure.current))
+                }
+                stopped = true; break
+            }
             if !exists {
                 onStatus("Loading \(bi + 1)/\(n) (\(d.blockNames[bi]))...")
                 let m = try loadOne(d, bi, onStatus: onStatus)
-                lock.lock(); slots[bi] = m; lock.unlock()
+                lock.lock(); slots[bi] = m; unwiredSlots.insert(bi); lock.unlock(); loadedAny = true
             }
-            wm = bi + 1
-            lock.lock(); watermark = wm; lock.unlock()
+            wm = bi + 1; lock.lock(); watermark = wm; lock.unlock()
         }
-        let finalMode: ANECacheMode = wm >= n ? .resident : (wm > 0 ? .partial : .onDemand)
-        lock.lock(); mode = finalMode; lock.unlock()
-        if wm >= n { NaKliLog.write("BUDGET mode=resident wm=\(wm)/\(n) \(sysMem().text)") }
-        return (false, CFAbsoluteTimeGetCurrent() - t0, wm, n)
+        if !stopped {
+            let finalMode: ANECacheMode = wm >= n ? .resident : (wm > 0 ? .partial : .onDemand)
+            lock.lock(); mode = finalMode; lock.unlock()
+            if wm >= n { NaKliLog.write(String(format: "BUDGET mode=resident wm=%d/%d exec=%.0f %@", wm, n, execMB, sysMem().text)) }
+        }
+        let hit = same && startWm > 0 && missingPinned == 0 && !loadedAny
+        return (hit, hit ? 0.0 : (CFAbsoluteTimeGetCurrent() - t0), wm, n)
     }
 
     private func kickPrefetch(_ bi: Int) {
@@ -183,7 +203,7 @@ final class ANEResidencyPool {
             self.lock.lock()
             let same = self.desc?.id == myID
             if same {
-                if let m = loaded { self.slots[bi] = m; self.passLoadSec += dt; self.passStreamed += 1 }
+                if let m = loaded { self.slots[bi] = m; self.unwiredSlots.insert(bi); self.passLoadSec += dt; self.passStreamed += 1 }
                 if let e = err { self.errors[bi] = e }
             }
             self.inFlight.removeValue(forKey: bi)
@@ -198,7 +218,7 @@ final class ANEResidencyPool {
         let wm = watermark
         var drop: [MLModel] = []
         for k in Array(slots.keys) where k >= wm && k != keepA && k != keepB {
-            if let m = slots.removeValue(forKey: k) { drop.append(m) }
+            if let m = slots.removeValue(forKey: k) { drop.append(m); unwiredSlots.remove(k) }
         }
         lock.unlock()
         if !drop.isEmpty {
@@ -208,7 +228,12 @@ final class ANEResidencyPool {
     }
 
     func beginPass() {
-        lock.lock(); passLoadSec = 0; passWaitSec = 0; passStreamed = 0; lock.unlock()
+        lock.lock(); passLoadSec = 0; passWaitSec = 0; passStreamed = 0
+        let wmNow = watermark, total = desc?.blockNames.count ?? 0
+        let canM = desc != nil && wmNow >= 2 && (0..<wmNow).allSatisfy { unwiredSlots.contains($0) }
+        let endI = wmNow >= total ? total - 1 : wmNow - 3
+        measuring = canM && endI >= 1; measureEndIdx = endI; measureCount = endI + 1; lock.unlock()
+        if canM && endI >= 1 { let w0 = sysMem().wireMB; lock.lock(); measureBaseWire = w0; lock.unlock() }
     }
 
     func passStats() -> (loadSec: Double, waitSec: Double, streamed: Int) {
@@ -238,7 +263,7 @@ final class ANEResidencyPool {
         }
         if wm < total {
             let lead = max(0, wm - 2)
-            if sysMem().wireMB > physTotalMB * 0.76 { lock.lock(); let w0 = watermark; var dr: [MLModel] = []; for k in Array(slots.keys) where k >= w0 && k != bi { if let x = slots.removeValue(forKey: k) { dr.append(x) } }; lock.unlock(); if !dr.isEmpty { evictQ.sync { dr.removeAll() } } }
+            if sysMem().wireMB > physTotalMB * 0.76 { lock.lock(); let w0 = watermark; var dr: [MLModel] = []; for k in Array(slots.keys) where k >= w0 && k != bi { if let x = slots.removeValue(forKey: k) { dr.append(x); unwiredSlots.remove(k) } }; lock.unlock(); if !dr.isEmpty { evictQ.sync { dr.removeAll() } } }
             if bi == lead && wm > 0 { kickPrefetch(wm) }
             else if bi >= lead && bi + 1 < total {
                 let nextIdx = max(wm, bi + 1)
@@ -247,6 +272,16 @@ final class ANEResidencyPool {
             }
         }
         try body(model)
+        lock.lock(); unwiredSlots.remove(bi)
+        let doLog = measuring && bi == measureEndIdx; let bWire = measureBaseWire, mCnt = measureCount, dOpt = desc
+        if doLog { measuring = false }; lock.unlock()
+        if doLog, let d = dOpt, mCnt > 0 {
+            let dw = sysMem().wireMB - bWire; let per = dw / Double(mCnt)
+            if per >= 30.0 && per <= 900.0 {
+                UserDefaults.standard.set(per, forKey: execKey(d))
+                NaKliLog.write(String(format: "DEXEC %@ %.0fMB/ch (cnt=%d dw=%.0f est=%.0f)", d.id, per, mCnt, dw, d.execReserveMB))
+            }
+        }
         if bi == total - 1 && wm < total { evictAbove(except: -1, -1) }
     }
 
@@ -256,10 +291,11 @@ final class ANEResidencyPool {
         let mid = desc?.id ?? ""
         var drop: [MLModel] = []
         if watermark > 0 {
-            watermark = max(0, watermark - 4)
+            let step = max(1, (4 + (desc?.chunkSize ?? 1) - 1) / (desc?.chunkSize ?? 1))
+            watermark = max(0, watermark - step)
             let nw = watermark
             for k in Array(slots.keys) where k >= nw {
-                if let m = slots.removeValue(forKey: k) { drop.append(m) }
+                if let m = slots.removeValue(forKey: k) { drop.append(m); unwiredSlots.remove(k) }
             }
         }
         let nw = watermark
@@ -275,7 +311,7 @@ final class ANEResidencyPool {
         lock.lock()
         let had = !slots.isEmpty
         var drop = Array(slots.values)
-        slots.removeAll(); errors.removeAll(); desc = nil; watermark = 0
+        slots.removeAll(); unwiredSlots.removeAll(); errors.removeAll(); desc = nil; watermark = 0; measuring = false
         lock.unlock()
         if !drop.isEmpty {
             evictQ.sync { drop.removeAll() }
