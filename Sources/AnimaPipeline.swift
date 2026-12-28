@@ -429,8 +429,8 @@ final class AnimaPipeline {
             let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
             var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
             let sigmas = (0...req.steps).map { i -> Float in let u = Float(req.steps - i) / Float(req.steps); return (req.shift * u) / (1.0 + (req.shift - 1.0) * u) }
-            let cacheKey = useMF ? "AnimaMF:c\(desc.chunkSize):\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
             let desc = ModelDescriptor.fromAnima(bucket: bucket, assets: ditAssets, blockNames: chunks, seqLen: seqLen, isMF: useMF)
+            let cacheKey = useMF ? "AnimaMF:c\(desc.chunkSize):\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
             var stem: MLModel, head: MLModel, ping: (MLMultiArray, MLMultiArray)
             let tL0 = CFAbsoluteTimeGetCurrent()
             cacheLock.lock()
