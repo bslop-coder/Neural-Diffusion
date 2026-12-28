@@ -28,7 +28,7 @@ final class AnimaPipeline {
     private let cacheLock = NSLock()
     private var cachedKey = ""
     private var cachedStem: MLModel?
-    private let streamer = BlockStreamer()
+    private let pool = ANEResidencyPool()
     private var cachedHead: MLModel?
     private var cachedPing: (MLMultiArray, MLMultiArray)?
     private var cachedLoRA: LoRABuffer?
@@ -36,7 +36,7 @@ final class AnimaPipeline {
 
     init() {
         memObs = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.streamer.handleMemoryWarning(persist: true)
+            self?.pool.handleMemoryWarning()
         }
     }
 
@@ -48,7 +48,7 @@ final class AnimaPipeline {
         cachedKey = ""; cachedStem = nil; cachedHead = nil; cachedPing = nil
         if reason != "switch" { cachedLoRA = nil }
         cacheLock.unlock()
-        streamer.clear(reason)
+        pool.clear(reason)
     }
 
     private func thermStr() -> String {
@@ -255,7 +255,7 @@ final class AnimaPipeline {
             optsC.outputBackings = ["y": obC]
             var obU: MLMultiArray? = nil
             if paired { obU = (bi & 1) == 0 ? pingU!.0 : pingU!.1; optsU.outputBackings = ["y": obU!] }
-            try streamer.withBlock(bi) { bm in
+            try pool.withBlock(bi) { bm in
                 try autoreleasepool {
                     var dC: [String: Any] = ["x": hC, "emb": emb, "lora": lora, "ctx": ctxC, "cos": cos3, "sin": sin3]
                     if let lb = loraBuf {
@@ -414,7 +414,7 @@ final class AnimaPipeline {
         NaKliLog.write("START \(req.width)x\(req.height)\(rTag) b=\(bucket) steps=\(req.steps) cfg=\(req.cfg) plen=\(req.prompt.count) free=\(Int(minFree)) fp=\(Int(peakFP)) \(thermStr())")
         do {
             let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
-            if minFree < 2000 { clearCache("lowMemBeforeTE") }
+            if !plist.allSatisfy({ ctxCache[$0] != nil }) { pool.acquireStage(.textEncoder, reserveMB: 550) }
             let t0 = CFAbsoluteTimeGetCurrent()
             let (ctxMap, tokMap, textSeqLen, adapterMasked) = try encodePrompts(plist, bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
             let tTE = CFAbsoluteTimeGetCurrent() - t0
@@ -426,7 +426,7 @@ final class AnimaPipeline {
             var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
             let sigmas = (0...req.steps).map { i -> Float in let u = Float(req.steps - i) / Float(req.steps); return (req.shift * u) / (1.0 + (req.shift - 1.0) * u) }
             let cacheKey = useMF ? "AnimaMF:\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
-            let defMax = (useMF && seqLen >= 4096) ? min(20, chunks.count) : chunks.count
+            let desc = ModelDescriptor.fromAnima(bucket: bucket, assets: ditAssets, blockNames: chunks, seqLen: seqLen, isMF: useMF)
             var stem: MLModel, head: MLModel, ping: (MLMultiArray, MLMultiArray)
             let tL0 = CFAbsoluteTimeGetCurrent()
             cacheLock.lock()
@@ -443,10 +443,10 @@ final class AnimaPipeline {
                 ping = (MLMultiArray(pixelBuffer: aPB, shape: shapeNS([1, 2048, 1, seqLen])), MLMultiArray(pixelBuffer: bPB, shape: shapeNS([1, 2048, 1, seqLen])))
                 cacheLock.lock(); cachedKey = cacheKey; cachedStem = stem; cachedHead = head; cachedPing = ping; cacheLock.unlock()
             }
-            let stRes = try streamer.prepare(key: cacheKey, names: chunks, assets: ditAssets, cacheBucket: bucket, functionName: mfFn, defaultMax: defMax, isCancelled: isCancelled, onStatus: onStatus)
+            let stRes = try pool.prepare(desc, isCancelled: isCancelled, onStatus: onStatus)
             let tLoad = (shHit && stRes.hit) ? 0.0 : (CFAbsoluteTimeGetCurrent() - tL0)
-            let (lf, lp) = sampleMem(&minFree, &peakFP)
-            NaKliLog.write(String(format: "LOAD %.2fs hit=%d max=%d pin=%d/%d %@ %@", tLoad, (shHit && stRes.hit) ? 1 : 0, stRes.maxRes, stRes.pinned, chunks.count, sysMem().text, thermStr()))
+            let _ = sampleMem(&minFree, &peakFP)
+            NaKliLog.write(String(format: "LOAD %.2fs hit=%d wm=%d/%d p=%@ %@ %@", tLoad, (shHit && stRes.hit) ? 1 : 0, stRes.wm, stRes.total, pool.pressureLevel, sysMem().text, thermStr()))
             var pingU: (MLMultiArray, MLMultiArray)? = nil
             if useCFG {
                 let uA = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
@@ -477,17 +477,18 @@ final class AnimaPipeline {
                     let tc0 = CFAbsoluteTimeGetCurrent()
                     let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                     let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
-                    streamer.beginPass()
+                    pool.beginPass()
                     let (vFin, c1) = try runStep(xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, totalBlks: chunks.count, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf, logTop5: i == 0); sCPU += c1
                     let tc2 = CFAbsoluteTimeGetCurrent(); let dt = sigmas[i + 1] - sigmas[i]
                     for j in 0..<lat.count { lat[j] += dt * vFin[j] }; sCPU += CFAbsoluteTimeGetCurrent() - tc2
                 }
                 tCPU += sCPU
                 let (sf, sp) = sampleMem(&minFree, &peakFP)
-                let ps = streamer.passStats(); let ov = ps.loadSec > 0 ? Int(max(0, min(100, (1.0 - ps.waitSec / ps.loadSec) * 100.0))) : 0; let sTag = ps.streamed > 0 ? String(format: " sl=%.2fs sw=%.2fs ov=%d%%", ps.loadSec, ps.waitSec, ov) : ""; NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms%@ %@ %@", i + 1, req.steps, (CFAbsoluteTimeGetCurrent() - ts0) * 1000.0, sCPU * 1000.0, sTag, sysMem().text, thermStr()))
+                let ps = pool.passStats(); let ov = ps.loadSec > 0 ? Int(max(0, min(100, (1.0 - ps.waitSec / ps.loadSec) * 100.0))) : 0; let sTag = ps.streamed > 0 ? String(format: " sl=%.2fs sw=%.2fs ov=%d%%", ps.loadSec, ps.waitSec, ov) : ""; NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms%@ %@ %@", i + 1, req.steps, (CFAbsoluteTimeGetCurrent() - ts0) * 1000.0, sCPU * 1000.0, sTag, sysMem().text, thermStr()))
             }
             let tRun = CFAbsoluteTimeGetCurrent() - tR0
             if isCancelled() { throw err("Cancelled") }
+            pool.acquireStage(.vae, reserveMB: 350)
             let tV0 = CFAbsoluteTimeGetCurrent(); var imgOpt: UIImage?; var tileCount = 1
             try autoreleasepool {
                 let vae = try loadSharedModel(stem: "vae_dec_512", bucket: bucket, ditAssets: ditAssets, sharedAssets: sharedAssets, onStatus: onStatus)
