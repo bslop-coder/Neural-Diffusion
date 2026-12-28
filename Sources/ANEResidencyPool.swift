@@ -2,6 +2,8 @@ import CoreML
 import Foundation
 import UIKit
 
+enum ANECacheMode: String { case resident, partial, onDemand }
+
 enum ANEStage: String {
     case textEncoder = "TE"
     case dit = "DiT"
@@ -17,6 +19,7 @@ final class ANEResidencyPool {
 
     private var desc: ModelDescriptor?
     private var watermark = 0
+    private var mode: ANECacheMode = .resident
     private var slots: [Int: MLModel] = [:]
     private var inFlight: [Int: DispatchSemaphore] = [:]
     private var errors: [Int: Error] = [:]
@@ -26,34 +29,42 @@ final class ANEResidencyPool {
 
     var currentID: String { lock.lock(); defer { lock.unlock() }; return desc?.id ?? "" }
     var currentWatermark: Int { lock.lock(); defer { lock.unlock() }; return watermark }
+    var currentMode: String { lock.lock(); defer { lock.unlock() }; return mode.rawValue }
     var pressureLevel: String { pressure.current }
 
-    private static let bTag: String = {
-        guard let u = Bundle.main.executableURL,
-              let d = (try? u.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return "0" }
-        return String(Int(d.timeIntervalSince1970))
+    private static let osTag: String = {
+        ProcessInfo.processInfo.operatingSystemVersionString.replacingOccurrences(of: " ", with: "_")
     }()
 
-    private func warmKey(_ mid: String, _ bi: Int) -> String { "nakli.c.\(Self.bTag).\(mid).\(bi)" }
+    private static func fnv64(_ s: String) -> String {
+        var h: UInt64 = 14695981039346656037
+        for b in s.utf8 { h ^= UInt64(b); h = h &* 1099511628211 }
+        return String(h, radix: 16)
+    }
 
-    private func osFloorMB() -> Double { max(1550.0, physTotalMB * 0.25) }
+    private func warmKey(_ d: ModelDescriptor, _ bi: Int) -> String {
+        let dir = d.assets["dit_stem"]?.deletingLastPathComponent().path ?? d.bucket
+        return "nakli.c.\(Self.osTag).\(Self.fnv64(dir)).\(d.id).\(bi)"
+    }
 
-    private func hasBudget(nextMB: Double, execMB: Double, isTail: Bool) -> Bool {
+    private func osFloorMB() -> Double { max(1200.0, physTotalMB * 0.16) }
+
+    private func hasBudget(pinnedSoFar: Int, nextMB: Double, execMB: Double, isTail: Bool) -> Bool {
         if pressure.isElevated { return false }
         let m = sysMem()
-        if m.freeMB < 0 { return true }
-        let rotMB = isTail ? 0.0 : nextMB * 2.0
-        let need = execMB + rotMB
-        let sysOK = (m.usedMB + need + osFloorMB()) < physTotalMB
-        let wireOK = (m.wireMB + need) < (physTotalMB * 0.48)
-        let poolOK = (m.freeMB + m.inactiveMB) > (need + 550.0)
-        return sysOK && wireOK && poolOK
+        if m.dtAvailMB < 0 { return true }
+        let projExec = (Double(pinnedSoFar) + 1.0) * execMB
+        let rotMB = isTail ? 0.0 : (nextMB + execMB) * 2.0
+        let need = projExec + rotMB
+        let wireOK = (m.wireMB + need) < (physTotalMB * 0.70)
+        let dtOK = m.dtAvailMB > (need + osFloorMB())
+        return wireOK && dtOK
     }
 
     func acquireStage(_ stage: ANEStage, reserveMB: Double) {
         lock.lock()
         let cur = sysMem()
-        let headroom = max(cur.freeMB, physTotalMB - cur.usedMB - osFloorMB())
+        let headroom = cur.dtAvailMB >= 0 ? cur.dtAvailMB : physTotalMB
         if (!pressure.isElevated && headroom >= reserveMB) || slots.isEmpty {
             lock.unlock(); return
         }
@@ -87,18 +98,22 @@ final class ANEResidencyPool {
 
     private func warmMissing(_ d: ModelDescriptor, isCancelled: () -> Bool, onStatus: (String) -> Void) throws {
         let ud = UserDefaults.standard
-        let missing = (0..<d.blockNames.count).filter { !ud.bool(forKey: warmKey(d.id, $0)) }
+        let dir = d.assets["dit_stem"]?.deletingLastPathComponent().path ?? d.bucket
+        NaKliLog.write("PATH \(d.id) os=\(Self.osTag) dir=\(dir)")
+        let missing = (0..<d.blockNames.count).filter { !ud.bool(forKey: warmKey(d, $0)) }
         if missing.isEmpty { return }
         let t0 = CFAbsoluteTimeGetCurrent()
         for bi in missing {
             if isCancelled() { throw NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]) }
             onStatus("Specializing ANE \(bi + 1)/\(d.blockNames.count) (\(d.blockNames[bi]))...")
+            let tb0 = CFAbsoluteTimeGetCurrent()
             try autoreleasepool {
                 let m = try loadOne(d, bi, onStatus: onStatus)
                 _ = m
             }
-            ud.set(true, forKey: warmKey(d.id, bi))
-            NaKliLog.write(String(format: "WARM %@ b%02d/%d %@", d.id, bi + 1, d.blockNames.count, sysMem().text))
+            let ms = (CFAbsoluteTimeGetCurrent() - tb0) * 1000.0
+            ud.set(true, forKey: warmKey(d, bi))
+            NaKliLog.write(String(format: "WARM %@ b%02d/%d %.0fms %@", d.id, bi + 1, d.blockNames.count, ms, sysMem().text))
         }
         NaKliLog.write(String(format: "WARM DONE %@ %.1fs (%d blk)", d.id, CFAbsoluteTimeGetCurrent() - t0, missing.count))
     }
@@ -128,8 +143,10 @@ final class ANEResidencyPool {
             if isCancelled() { throw NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]) }
             let bMB = Double(d.blockBytes[bi]) / 1_048_576.0
             let isTail = bi >= n - 2
-            if bi > 0 && !hasBudget(nextMB: bMB, execMB: d.execReserveMB, isTail: isTail) {
-                NaKliLog.write("BUDGET stop wm=\(wm)/\(n) \(sysMem().text) p=\(pressure.current)")
+            if !hasBudget(pinnedSoFar: wm, nextMB: bMB, execMB: d.execReserveMB, isTail: isTail) {
+                let md: ANECacheMode = wm > 0 ? .partial : .onDemand
+                lock.lock(); mode = md; lock.unlock()
+                NaKliLog.write(String(format: "BUDGET mode=%@ wm=%d/%d exec=%.0f %@ p=%@", md.rawValue, wm, n, d.execReserveMB, sysMem().text, pressure.current))
                 break
             }
             lock.lock(); let exists = slots[bi] != nil; lock.unlock()
@@ -141,6 +158,9 @@ final class ANEResidencyPool {
             wm = bi + 1
             lock.lock(); watermark = wm; lock.unlock()
         }
+        let finalMode: ANECacheMode = wm >= n ? .resident : (wm > 0 ? .partial : .onDemand)
+        lock.lock(); mode = finalMode; lock.unlock()
+        if wm >= n { NaKliLog.write("BUDGET mode=resident wm=\(wm)/\(n) \(sysMem().text)") }
         return (false, CFAbsoluteTimeGetCurrent() - t0, wm, n)
     }
 
@@ -218,7 +238,8 @@ final class ANEResidencyPool {
         }
         if wm < total {
             let lead = max(0, wm - 2)
-            if bi == lead { kickPrefetch(wm) }
+            if sysMem().wireMB > physTotalMB * 0.76 { lock.lock(); let w0 = watermark; var dr: [MLModel] = []; for k in Array(slots.keys) where k >= w0 && k != bi { if let x = slots.removeValue(forKey: k) { dr.append(x) } }; lock.unlock(); if !dr.isEmpty { evictQ.sync { dr.removeAll() } } }
+            if bi == lead && wm > 0 { kickPrefetch(wm) }
             else if bi >= lead && bi + 1 < total {
                 let nextIdx = max(wm, bi + 1)
                 evictAbove(except: bi, nextIdx)

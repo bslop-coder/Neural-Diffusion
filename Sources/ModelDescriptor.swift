@@ -39,9 +39,8 @@ struct ModelDescriptor {
     }
 
     static func estimateExecMB(seqLen: Int, loraRank: Int) -> Double {
-        let base = Double(seqLen) * 0.048 + 16.0
-        let loraMul = loraRank > 0 ? 1.24 : 1.0
-        return max(64.0, base * loraMul)
+        let perTok = loraRank > 0 ? 0.056 : 0.032
+        return max(40.0, Double(seqLen) * perTok)
     }
 
     static func fromAnima(bucket: String, assets: [String: URL], blockNames: [String], seqLen: Int, isMF: Bool) -> ModelDescriptor {

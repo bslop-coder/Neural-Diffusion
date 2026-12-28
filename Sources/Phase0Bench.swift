@@ -471,42 +471,41 @@ func runLoRABlk(url: URL, fn: String, s: Int, ctxLen: Int = 512, r: Int = 32) th
                   fn, loadMs, avgMs, avgMs * 28.0 / 1000.0, avgMs * 28.0 * 8.0 / 1000.0, zSt.meanAbs, st.meanAbs, st.nan, st.inf)
 }
 
-private let nakliHostPort = mach_host_self()
-
 struct SysMem {
     let freeMB: Double
-    let activeMB: Double
     let inactiveMB: Double
     let wireMB: Double
     let compMB: Double
-    var usedMB: Double { activeMB + wireMB + compMB }
+    let usedMB: Double
+    let dtAvailMB: Double
     var text: String {
-        String(format: "sysU=%.0f(w=%.0f c=%.0f) sysF=%.0f fp=%.0f appF=%.0f",
-               usedMB, wireMB, compMB, freeMB, footprintMB(), availMB())
+        String(format: "dtA=%.0f sysU=%.0f(w=%.0f c=%.0f) fp=%.0f appF=%.0f",
+               dtAvailMB, usedMB, wireMB, compMB, footprintMB(), availMB())
     }
 }
 
 func sysMem() -> SysMem {
+    let phys = ProcessInfo.processInfo.physicalMemory
+    let host = mach_host_self()
+    defer { mach_port_deallocate(mach_task_self_, host) }
     var st = vm_statistics64()
-    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.stride / MemoryLayout<integer_t>.stride)
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
     let kr = withUnsafeMutablePointer(to: &st) {
         $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-            host_statistics64(nakliHostPort, HOST_VM_INFO64, $0, &count)
+            host_statistics64(host, HOST_VM_INFO64, $0, &count)
         }
     }
-    guard kr == KERN_SUCCESS else {
-        return SysMem(freeMB: -1, activeMB: -1, inactiveMB: -1, wireMB: -1, compMB: -1)
-    }
     var ps: vm_size_t = 0
-    host_page_size(nakliHostPort, &ps)
+    guard kr == KERN_SUCCESS, host_page_size(host, &ps) == KERN_SUCCESS else {
+        return SysMem(freeMB: -1, inactiveMB: -1, wireMB: -1, compMB: -1, usedMB: -1, dtAvailMB: -1)
+    }
     let mb = Double(ps) / 1_048_576.0
-    return SysMem(
-        freeMB: Double(st.free_count + st.speculative_count) * mb,
-        activeMB: Double(st.active_count) * mb,
-        inactiveMB: Double(st.inactive_count) * mb,
-        wireMB: Double(st.wire_count) * mb,
-        compMB: Double(st.compressor_page_count) * mb
-    )
+    let usedPg = max(0, Int(st.internal_page_count) - Int(st.purgeable_count) + Int(st.wire_count) + Int(st.compressor_page_count))
+    let usedBytes = UInt64(usedPg) * UInt64(ps)
+    var dtAv = phys > usedBytes ? phys - usedBytes : 0
+    let procAv = UInt64(os_proc_available_memory())
+    if procAv > 0 { dtAv = min(dtAv, procAv) }
+    return SysMem(freeMB: Double(st.free_count + st.speculative_count) * mb, inactiveMB: Double(st.inactive_count) * mb, wireMB: Double(st.wire_count) * mb, compMB: Double(st.compressor_page_count) * mb, usedMB: Double(usedBytes) / 1_048_576.0, dtAvailMB: Double(dtAv) / 1_048_576.0)
 }
 
 final class MemPressure {
