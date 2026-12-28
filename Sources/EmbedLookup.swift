@@ -233,6 +233,12 @@ enum AnimaRes {
         ResSpec(w: 1024, h: 1024),
         ResSpec(w: 512, h: 2048),
         ResSpec(w: 2048, h: 512),
+        ResSpec(w: 1536, h: 768),
+        ResSpec(w: 768, h: 1536),
+        ResSpec(w: 1152, h: 1024),
+        ResSpec(w: 1024, h: 1152),
+        ResSpec(w: 1536, h: 1024),
+        ResSpec(w: 1024, h: 1536),
     ]
     static let presets: [ResSpec] = [
         ResSpec(w: 512, h: 512),
@@ -242,6 +248,10 @@ enum AnimaRes {
         ResSpec(w: 1024, h: 768),
         ResSpec(w: 576, h: 1024),
         ResSpec(w: 1024, h: 576),
+        ResSpec(w: 1536, h: 768),
+        ResSpec(w: 768, h: 1536),
+        ResSpec(w: 1536, h: 1024),
+        ResSpec(w: 1024, h: 1536),
     ]
     static func compatible(mfBuckets: [Int], has512: Bool, has1024: Bool) -> [ResSpec] {
         let bs = Set(mfBuckets)
