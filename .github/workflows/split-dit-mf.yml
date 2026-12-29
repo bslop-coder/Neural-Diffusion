@@ -1,0 +1,71 @@
+name: Split AnimaMF Single-Function
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        default: "52362548803"
+      probe_only:
+        default: "true"
+jobs:
+  split:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir coremltools==9.0 numpy==1.26.4
+          mkdir -p dl src work out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ inputs.probe_only }}" = "true" ]; then
+            gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n animamf-tmp-c0 -D dl
+          else
+            gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -p "animamf-tmp-*" -D dl
+          fi
+          find dl -name "*.zip" -exec unzip -q {} -d src \;
+          rm -rf dl
+      - run: |
+          python3 - <<'PY'
+          import copy, glob, hashlib, os, shutil, subprocess, coremltools as ct
+          def sha(p):
+              h = hashlib.sha256()
+              with open(p, "rb") as f:
+                  for b in iter(lambda: f.read(4194304), b""): h.update(b)
+              return h.hexdigest()
+          for pkg in sorted(glob.glob("src/dit_b*.mlpackage")):
+              name = os.path.splitext(os.path.basename(pkg))[0]
+              m = ct.models.MLModel(pkg, skip_model_load=True)
+              sp = m.get_spec()
+              desc = sp.description
+              fns = list(sp.mlProgram.functions.keys())
+              fds = {fd.name: fd for fd in desc.functions}
+              print("PKG", name, "fns=", fns, "fds=", list(fds.keys()), flush=True)
+              wshas = {}
+              for fn in fns:
+                  s2 = copy.deepcopy(sp)
+                  fp = copy.deepcopy(s2.mlProgram.functions[fn])
+                  s2.mlProgram.functions.clear()
+                  s2.mlProgram.functions["main"].CopyFrom(fp)
+                  fd = fds[fn]
+                  del s2.description.input[:]; del s2.description.output[:]
+                  s2.description.input.extend(fd.input); s2.description.output.extend(fd.output)
+                  del s2.description.functions[:]; s2.description.defaultFunctionName = ""
+                  td = f"work/{name}_{fn}"; os.makedirs(td, exist_ok=True)
+                  tp = f"{td}/{name}.mlpackage"
+                  shutil.copytree(pkg, tp)
+                  s2.SerializeToString()
+                  with open(f"{tp}/Data/com.apple.CoreML/model.mlmodel", "wb") as f: f.write(s2.SerializeToString())
+                  subprocess.run(["xcrun", "coremlcompiler", "compile", tp, f"out/{fn}", "--platform", "ios"], check=True)
+                  cm = f"out/{fn}/{name}.mlmodelc"
+                  mil = os.path.getsize(f"{cm}/model.mil")
+                  wb = f"{cm}/weights/weight.bin"
+                  ws = sha(wb); wshas[fn] = ws
+                  print(f"  {fn}: mil={mil/1024:.0f}KB wt={os.path.getsize(wb)/1048576:.1f}MB sha={ws[:12]}", flush=True)
+                  shutil.rmtree(td)
+              assert len(set(wshas.values())) == 1, wshas
+              print("WT MATCH 100%", name, flush=True)
+              shutil.rmtree(pkg)
+          PY
