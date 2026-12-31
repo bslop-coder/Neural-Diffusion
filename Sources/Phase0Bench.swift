@@ -697,8 +697,9 @@ func runK2Pkg(url: URL, name: String, s: Int, isDyn: Bool) throws -> String {
             let xPB = try makePixelBuffer(width: s, height: D, format: kCVPixelFormatType_OneComponent16Half)
             let yPB = try makePixelBuffer(width: s, height: D, format: kCVPixelFormatType_OneComponent16Half)
             fillHalf(xPB) { Float16(Double(($0 & 15) - 7) * 0.03) }
-            let dict: [String: Any] = [
-                "x": MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, D, 1, s])),
+            let xArr = MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, D, 1, s]))
+            let dict: [String: Any] = name == "k2o_mlp_only" ? ["x": xArr] : [
+                "x": xArr,
                 "ps": try fillArr([1, D, 1, 1], 1.0), "sh": try fillArr([1, D, 1, 1], 0.0),
                 "pg": try fillArr([1, D, 1, 1], 1.0), "qs": try fillArr([1, D, 1, 1], 1.0),
                 "qsh": try fillArr([1, D, 1, 1], 0.0), "qg": try fillArr([1, D, 1, 1], 1.0),

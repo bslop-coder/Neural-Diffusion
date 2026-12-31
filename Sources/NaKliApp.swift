@@ -148,8 +148,10 @@ final class BenchVM: ObservableObject {
         Task.detached(priority: .userInitiated) {
             defer { Task { @MainActor in self.running = false; UIApplication.shared.isIdleTimerDisabled = false } }
             let specs: [(String, Int, Bool)] = [
-                ("k2_w8a8", 4352, false), ("k2_w4_lin_a16", 4352, false),
-                ("k2_w4_lin_a8", 4352, false), ("k2_w4_pal_a8", 4352, false), ("k2_dyn_w8", 4352, true),
+                ("k2o_mlp_only", 4352, false), ("k2o_w8_t8", 4352, false),
+                ("k2o_w8_all_a8_t8", 4352, false), ("k2o_w8_s2560", 2560, false),
+                ("k2o_w4_pal_g16_t8", 4352, false), ("k2o_w4_pal_g128_t8", 4352, false),
+                ("k2_w8a8", 4352, false), ("k2_w4_pal_a8", 4352, false),
             ]
             for (nm, sq, isDyn) in specs {
                 await MainActor.run { self.add("\n[\(nm)]") }
