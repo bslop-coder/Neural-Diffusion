@@ -101,7 +101,7 @@ final class ANEResidencyPool {
     }
 
     private func loadOne(_ d: ModelDescriptor, _ bi: Int, onStatus: (String) -> Void) throws -> MLModel {
-        let u = try AnimaAssets.compiledModel(stem: d.blockNames[bi], assets: d.assets, cacheBucket: d.bucket, onStatus: onStatus)
+        let u = try AnimaAssets.compiledModel(stem: d.blockNames[bi], assets: d.assets, cacheBucket: d.cacheBucket, onStatus: onStatus)
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
         if let fn = d.functionName { cfg.functionName = fn }
@@ -128,14 +128,16 @@ final class ANEResidencyPool {
             NaKliLog.write(String(format: "WARM %@ b%02d/%d %.0fms %@", d.id, bi + 1, d.blockNames.count, ms, sysMem().text))
         }
         NaKliLog.write(String(format: "WARM DONE %@ %.1fs (%d blk)", d.id, CFAbsoluteTimeGetCurrent() - t0, missing.count))
-        let ts0 = CFAbsoluteTimeGetCurrent(), d0 = sysMem().dtAvailMB; var prev = d0
-        for step in 0..<12 {
+        let ts0 = CFAbsoluteTimeGetCurrent(), d0 = sysMem().dtAvailMB; var prev = d0, stable = 0
+        for step in 0..<30 {
             if isCancelled() { throw NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]) }
             onStatus("Settling ANE memory...")
             Thread.sleep(forTimeInterval: 0.5)
             let cur = sysMem().dtAvailMB
-            if cur < 0 || cur >= physTotalMB * 0.65 || (step >= 2 && cur <= prev + 64.0) { prev = cur; break }
+            if cur < 0 { prev = cur; break }
+            stable = abs(cur - prev) <= 48.0 ? stable + 1 : 0
             prev = cur
+            if step >= 8 && (cur >= physTotalMB * 0.65 || stable >= 4) { break }
         }
         NaKliLog.write(String(format: "SETTLE dtA=%.0f->%.0fMB %.1fs", d0, prev, CFAbsoluteTimeGetCurrent() - ts0))
     }

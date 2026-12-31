@@ -89,7 +89,26 @@ enum AnimaAssets {
         LoRAInfo.ensureDir()
     }
 
+    static func isSF(in assets: [String: URL]) -> Bool {
+        assets["sf_4096_dit_stem"] != nil && assets["sfw_dit_stem"] != nil
+    }
+
+    static func resolveSF(from assets: [String: URL], seqLen: Int = 4096) -> [String: URL] {
+        var out: [String: URL] = [:]
+        let pref = "sf_\(seqLen)_"
+        for (k, u) in assets {
+            if k.hasPrefix("sf_") || k.hasPrefix("sfw_") || k.hasPrefix("dit_b") || k == "dit_stem" || k == "dit_head" { continue }
+            out[k] = u
+        }
+        for (k, u) in assets where k.hasPrefix(pref) {
+            let stem = String(k.dropFirst(pref.count))
+            if let wb = assets["sfw_\(stem)"] { out[stem] = u; out["sfw_\(stem)"] = wb }
+        }
+        return out
+    }
+
     static func mfBuckets(in assets: [String: URL]) -> [Int] {
+        if isSF(in: assets) { return [4096] }
         guard let u = assets["dit_meta.json"], let d = try? Data(contentsOf: u),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               (j["format"] as? String) == "mf",
@@ -98,6 +117,14 @@ enum AnimaAssets {
     }
 
     static func mfMeta(in assets: [String: URL]) -> (buckets: [Int], loraRank: Int, kRes: Float) {
+        if isSF(in: assets) {
+            var lr = 32, kr: Float = 16.0
+            if let u = assets["dit_meta.json"], let d = try? Data(contentsOf: u), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                if let r = (j["lora_rank"] as? NSNumber)?.intValue { lr = r }
+                if let k = (j["k_res"] as? NSNumber)?.floatValue { kr = k }
+            }
+            return ([4096], lr, kr)
+        }
         guard let u = assets["dit_meta.json"], let d = try? Data(contentsOf: u),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
               (j["format"] as? String) == "mf",
@@ -119,6 +146,18 @@ enum AnimaAssets {
             for case let u as URL in en {
                 let name = u.lastPathComponent
                 let ext = u.pathExtension
+                let p = u.path
+                if p.contains("/sf/") {
+                    if ext == "mlpackage" || ext == "mlmodelc" {
+                        if p.contains("/sf/s4096/") { found["sf_4096_\(u.deletingPathExtension().lastPathComponent)"] = u }
+                        en.skipDescendants()
+                    }
+                    continue
+                }
+                if p.contains("/sf_weights/") {
+                    if ext == "bin" { found["sfw_\(u.deletingPathExtension().lastPathComponent)"] = u }
+                    continue
+                }
                 if ext == "mlmodelc" || ext == "mlpackage" {
                     let stem = u.deletingPathExtension().lastPathComponent
                     if ext == "mlmodelc" || found[stem + ".mlmodelc"] == nil {
@@ -153,7 +192,8 @@ enum AnimaAssets {
     }
 
     static func status(bucket: String) -> BucketStatus {
-        let own = scan(bucket: bucket)
+        let rawOwn = scan(bucket: bucket)
+        let own = (bucket == "AnimaMF" && isSF(in: rawOwn)) ? resolveSF(from: rawOwn, seqLen: 4096) : rawOwn
         let shared = bucket == "Anima512" ? own : scan(bucket: "Anima512")
         let (stems, cov) = discoverChunks(in: own)
         let hasStem = own["dit_stem"] != nil
@@ -199,9 +239,33 @@ enum AnimaAssets {
             if let sDate, let cDate, cDate >= sDate { return cached }
         }
         onStatus("Compiling \(cacheBucket)/\(stem)...")
-        let tmp = try MLModel.compileModel(at: src)
+        var stage: URL? = nil
+        var compSrc = src
+        if let wBin = assets["sfw_\(stem)"] {
+            let st = compiledDir(bucket: cacheBucket).appendingPathComponent("_stg_\(stem).mlpackage", isDirectory: true)
+            try? fm.removeItem(at: st)
+            try fm.createDirectory(at: st.appendingPathComponent("Data/com.apple.CoreML/weights", isDirectory: true), withIntermediateDirectories: true)
+            func lk(_ a: URL, _ b: URL) throws { if (try? fm.linkItem(at: a, to: b)) == nil { try fm.copyItem(at: a, to: b) } }
+            try lk(src.appendingPathComponent("Manifest.json"), st.appendingPathComponent("Manifest.json"))
+            try lk(src.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel"), st.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel"))
+            try lk(wBin, st.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin"))
+            stage = st; compSrc = st
+        }
+        defer { if let st = stage { try? fm.removeItem(at: st) } }
+        let tmp = try MLModel.compileModel(at: compSrc)
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }
+        if let wBin = assets["sfw_\(stem)"] {
+            let cw = cached.appendingPathComponent("weights/weight.bin")
+            let bak = cached.appendingPathComponent("weights/_wb.bak")
+            if fm.fileExists(atPath: cw.path) {
+                try? fm.removeItem(at: bak)
+                if (try? fm.moveItem(at: cw, to: bak)) != nil {
+                    if (try? fm.linkItem(at: wBin, to: cw)) != nil { try? fm.removeItem(at: bak) }
+                    else { try? fm.moveItem(at: bak, to: cw) }
+                }
+            }
+        }
         return cached
     }
 }
@@ -221,43 +285,21 @@ struct ResSpec: Hashable, Identifiable {
 
 enum AnimaRes {
     static let all: [ResSpec] = [
-        ResSpec(w: 512, h: 512),
-        ResSpec(w: 768, h: 768),
-        ResSpec(w: 576, h: 1024),
-        ResSpec(w: 1024, h: 576),
-        ResSpec(w: 512, h: 1152),
-        ResSpec(w: 1152, h: 512),
-        ResSpec(w: 768, h: 1024),
-        ResSpec(w: 1024, h: 768),
-        ResSpec(w: 512, h: 1536),
-        ResSpec(w: 1536, h: 512),
-        ResSpec(w: 1024, h: 1024),
-        ResSpec(w: 512, h: 2048),
-        ResSpec(w: 2048, h: 512),
-        ResSpec(w: 1536, h: 768),
-        ResSpec(w: 768, h: 1536),
-        ResSpec(w: 1152, h: 1024),
-        ResSpec(w: 1024, h: 1152),
-        ResSpec(w: 1536, h: 1024),
-        ResSpec(w: 1024, h: 1536),
+        ResSpec(w: 1024, h: 1024), ResSpec(w: 768, h: 1360), ResSpec(w: 1360, h: 768),
+        ResSpec(w: 832, h: 1248), ResSpec(w: 1248, h: 832), ResSpec(w: 720, h: 1440), ResSpec(w: 1440, h: 720),
+        ResSpec(w: 912, h: 1136), ResSpec(w: 1136, h: 912), ResSpec(w: 880, h: 1168), ResSpec(w: 1168, h: 880),
+        ResSpec(w: 800, h: 1280), ResSpec(w: 1280, h: 800), ResSpec(w: 688, h: 1488), ResSpec(w: 1488, h: 688),
+        ResSpec(w: 1536, h: 656), ResSpec(w: 656, h: 1536), ResSpec(w: 512, h: 2048), ResSpec(w: 2048, h: 512),
     ]
     static let presets: [ResSpec] = [
-        ResSpec(w: 512, h: 512),
-        ResSpec(w: 768, h: 768),
-        ResSpec(w: 1024, h: 1024),
-        ResSpec(w: 768, h: 1024),
-        ResSpec(w: 1024, h: 768),
-        ResSpec(w: 576, h: 1024),
-        ResSpec(w: 1024, h: 576),
-        ResSpec(w: 1536, h: 768),
-        ResSpec(w: 768, h: 1536),
-        ResSpec(w: 1536, h: 1024),
-        ResSpec(w: 1024, h: 1536),
+        ResSpec(w: 1024, h: 1024), ResSpec(w: 768, h: 1360), ResSpec(w: 1360, h: 768),
+        ResSpec(w: 832, h: 1248), ResSpec(w: 1248, h: 832), ResSpec(w: 880, h: 1168), ResSpec(w: 1168, h: 880),
+        ResSpec(w: 912, h: 1136), ResSpec(w: 1136, h: 912), ResSpec(w: 800, h: 1280), ResSpec(w: 1280, h: 800),
+        ResSpec(w: 688, h: 1488), ResSpec(w: 1536, h: 656),
     ]
     static func compatible(mfBuckets: [Int], has512: Bool, has1024: Bool) -> [ResSpec] {
         let bs = Set(mfBuckets)
-        return all.filter { sp in
-            bs.contains(sp.s) || (has512 && sp.w == 512 && sp.h == 512) || (has1024 && sp.w == 1024 && sp.h == 1024)
-        }
+        if bs.contains(4096) { return all.filter { $0.s <= 4096 && $0.w >= 512 && $0.h >= 512 } }
+        return all.filter { bs.contains($0.s) || (has512 && $0.w == 512 && $0.h == 512) || (has1024 && $0.w == 1024 && $0.h == 1024) }
     }
 }

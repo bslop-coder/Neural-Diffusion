@@ -21,9 +21,11 @@ struct ModelDescriptor {
     let execReserveMB: Double
     let loraRank: Int
     let kRes: Float
+    let isSF: Bool
+    let cacheBucket: String
 
     var totalBytes: Int64 { blockBytes.reduce(0, +) }
-    var isMF: Bool { functionName != nil }
+    var isMF: Bool { functionName != nil || isSF }
 
     static func dirBytes(_ url: URL) -> Int64 {
         var isDir: ObjCBool = false
@@ -56,7 +58,7 @@ struct ModelDescriptor {
         return fallback...fallback
     }
 
-    static func fromAnima(bucket: String, assets: [String: URL], blockNames: [String], seqLen: Int, isMF: Bool) -> ModelDescriptor {
+    static func fromAnima(bucket: String, assets: [String: URL], blockNames: [String], seqLen: Int, isMF: Bool, isSF: Bool = false) -> ModelDescriptor {
         var loraRank = 0
         var kRes: Float = 16.0
         var family = "anima"
@@ -73,18 +75,21 @@ struct ModelDescriptor {
             if let em = (j["exec_mb"] as? [String: NSNumber])?[String(seqLen)]?.doubleValue { execOverride = em }
         }
         let sizes = blockNames.map { nm -> Int64 in
-            if let u = assets[nm] { return dirBytes(u) }
-            return 80_000_000
+            var sum: Int64 = 0
+            if let u = assets[nm] { sum += dirBytes(u) }
+            if isSF, let wb = assets["sfw_\(nm)"] { sum += dirBytes(wb) }
+            return sum > 0 ? sum : 80_000_000
         }
-        let fn: String? = isMF ? "s\(seqLen)" : nil
+        let fn: String? = (isMF && !isSF) ? "s\(seqLen)" : nil
         let ranges = blockNames.enumerated().map { parseRange($0.element, fallback: $0.offset) }
         let chSize = max(1, ranges.first?.count ?? metaChunk)
-        let mid = isMF ? "\(family):\(bucket):c\(chSize):\(fn!)" : "\(family):\(bucket):c\(chSize):\(seqLen)"
+        let mid = isSF ? "\(family):\(bucket):sf:c\(chSize):s\(seqLen)" : (isMF ? "\(family):\(bucket):c\(chSize):\(fn!)" : "\(family):\(bucket):c\(chSize):\(seqLen)")
+        let cb = isSF ? "AnimaSF_s\(seqLen)" : bucket
         let execMB = execOverride ?? estimateExecMB(seqLen: seqLen, loraRank: loraRank)
         return ModelDescriptor(
             id: mid, family: family, quant: quant, bucket: bucket, assets: assets,
             blockNames: blockNames, chunkSize: chSize, blockRanges: ranges, blockBytes: sizes, functionName: fn,
-            seqLen: seqLen, execReserveMB: execMB, loraRank: loraRank, kRes: kRes
+            seqLen: seqLen, execReserveMB: execMB, loraRank: loraRank, kRes: kRes, isSF: isSF, cacheBucket: cb
         )
     }
 }

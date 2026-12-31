@@ -26,8 +26,9 @@ enum AnimaMath {
         return (cArr, sArr)
     }
 
-    static func rope3D(hp: Int, wp: Int, headDim: Int = 128) throws -> (MLMultiArray, MLMultiArray) {
-        let s = hp * wp
+    static func rope3D(hp: Int, wp: Int, headDim: Int = 128, padToSeq: Int = 0) throws -> (MLMultiArray, MLMultiArray) {
+        let realS = hp * wp
+        let s = padToSeq > realS ? padToSeq : realS
         let dh = (headDim / 6) * 2
         let dt = headDim - 2 * dh
         let nt = dt / 2
@@ -39,15 +40,15 @@ enum AnimaMath {
         let sArr = try MLMultiArray(shape: shape, dataType: .float16)
         fill4D(cArr) { c, pos in
             if c < nt { return 1.0 }
-            let y = pos / wp
-            let x = pos % wp
+            let y = pos < realS ? (pos / wp) : (hp + 16)
+            let x = pos < realS ? (pos % wp) : (wp + 16)
             if c < nt + nh { return cos(Float(y) * hFreq[c - nt]) }
             return cos(Float(x) * hFreq[c - nt - nh])
         }
         fill4D(sArr) { c, pos in
             if c < nt { return 0.0 }
-            let y = pos / wp
-            let x = pos % wp
+            let y = pos < realS ? (pos / wp) : (hp + 16)
+            let x = pos < realS ? (pos % wp) : (wp + 16)
             if c < nt + nh { return sin(Float(y) * hFreq[c - nt]) }
             return sin(Float(x) * hFreq[c - nt - nh])
         }

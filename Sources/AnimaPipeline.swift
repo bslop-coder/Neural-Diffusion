@@ -205,8 +205,9 @@ final class AnimaPipeline {
         return (cOut, tOut, textSeqLen, adapterMasked)
     }
 
-    private func patchifyToFP16(_ src: [Float], lh: Int, lw: Int) throws -> MLMultiArray {
-        let hp = lh / 2, wp = lw / 2, sq = hp * wp
+    private func patchifyToFP16(_ src: [Float], lh: Int, lw: Int, padToSeq: Int = 0) throws -> MLMultiArray {
+        let hp = lh / 2, wp = lw / 2, realS = hp * wp
+        let sq = padToSeq > realS ? padToSeq : realS
         let arr = try MLMultiArray(shape: [1, 68, 1, NSNumber(value: sq)], dataType: .float16)
         let sC = arr.strides[1].intValue, sS = arr.strides[3].intValue
         let p = arr.dataPointer.assumingMemoryBound(to: Float16.self)
@@ -221,6 +222,7 @@ final class AnimaPipeline {
                 }
             } }
         }
+        if sq > realS { for ch in 0..<64 { let b = ch * sC; for t in realS..<sq { p[b + t * sS] = 0 } } }
         return arr
     }
 
@@ -399,12 +401,16 @@ final class AnimaPipeline {
     }
 
     func generate(_ req: GenRequest, isCancelled: () -> Bool, onStatus: (String) -> Void) throws -> GenResult {
-        let seqLen = (req.width / 16) * (req.height / 16)
-        let mfAssets = AnimaAssets.scan(bucket: "AnimaMF")
+        let realSeq = (req.width / 16) * (req.height / 16)
+        let rawMF = AnimaAssets.scan(bucket: "AnimaMF")
+        let isSF = AnimaAssets.isSF(in: rawMF)
+        let mfAssets = isSF ? AnimaAssets.resolveSF(from: rawMF, seqLen: 4096) : rawMF
         let (mfChunks, mfCov) = AnimaAssets.discoverChunks(in: mfAssets)
-        let useMF = mfAssets["dit_stem"] != nil && mfAssets["dit_head"] != nil && AnimaAssets.mfBuckets(in: mfAssets).contains(seqLen) && (0..<28).allSatisfy { mfCov.contains($0) }
+        let sfOK = isSF && mfAssets["dit_stem"] != nil && mfAssets["dit_head"] != nil && realSeq <= 4096 && req.width >= 512 && req.height >= 512 && req.width % 16 == 0 && req.height % 16 == 0 && (0..<28).allSatisfy { mfCov.contains($0) }
+        let useMF = sfOK || (!isSF && mfAssets["dit_stem"] != nil && mfAssets["dit_head"] != nil && AnimaAssets.mfBuckets(in: mfAssets).contains(realSeq) && (0..<28).allSatisfy { mfCov.contains($0) })
+        let seqLen = sfOK ? 4096 : realSeq
         let bucket = useMF ? "AnimaMF" : AnimaBucket.name(width: req.width, height: req.height)
-        let mfFn: String? = useMF ? "s\(seqLen)" : nil
+        let mfFn: String? = (useMF && !sfOK) ? "s\(seqLen)" : nil
         let ditAssets = useMF ? mfAssets : AnimaAssets.scan(bucket: bucket)
         let sharedAssets = bucket == "Anima512" ? ditAssets : AnimaAssets.scan(bucket: "Anima512")
         let (chunks, cov) = useMF ? (mfChunks, mfCov) : AnimaAssets.discoverChunks(in: ditAssets)
@@ -414,7 +420,7 @@ final class AnimaPipeline {
         let lh = req.height / 8, lw = req.width / 8
         let useCFG = req.cfg > 1.001
         var minFree = availMB(), peakFP = footprintMB()
-        let rTag = useMF ? "(\(mfFn!))" : ""
+        let rTag = useMF ? (sfOK ? (realSeq == 4096 ? "(s4096)" : "(s4096p\(4096 - realSeq))") : "(\(mfFn!))") : ""
         NaKliLog.write("START \(req.width)x\(req.height)\(rTag) b=\(bucket) steps=\(req.steps) cfg=\(req.cfg) plen=\(req.prompt.count) free=\(Int(minFree)) fp=\(Int(peakFP)) \(thermStr())")
         do {
             let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
@@ -426,11 +432,11 @@ final class AnimaPipeline {
             let (qTok, tTok) = tokMap[req.prompt] ?? (0, 0)
             NaKliLog.write(String(format: "TE %.2fs tok=%d/%d@%d free=%d fp=%d %@", tTE, qTok, tTok, textSeqLen, Int(tf), Int(tp), thermStr()))
             if isCancelled() { throw err("Cancelled") }
-            let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128)
+            let (cos3, sin3) = try AnimaMath.rope3D(hp: lh / 2, wp: lw / 2, headDim: 128, padToSeq: seqLen)
             var lat = AnimaMath.gaussian(count: 16 * lh * lw, seed: req.seed)
             let sigmas = (0...req.steps).map { i -> Float in let u = Float(req.steps - i) / Float(req.steps); return (req.shift * u) / (1.0 + (req.shift - 1.0) * u) }
-            let desc = ModelDescriptor.fromAnima(bucket: bucket, assets: ditAssets, blockNames: chunks, seqLen: seqLen, isMF: useMF)
-            let cacheKey = useMF ? "AnimaMF:c\(desc.chunkSize):\(mfFn!)" : "\(bucket):\(lh)x\(lw)"
+            let desc = ModelDescriptor.fromAnima(bucket: bucket, assets: ditAssets, blockNames: chunks, seqLen: seqLen, isMF: useMF, isSF: sfOK)
+            let cacheKey = sfOK ? "AnimaSF:c\(desc.chunkSize):s4096" : (useMF ? "AnimaMF:c\(desc.chunkSize):\(mfFn!)" : "\(bucket):\(lh)x\(lw)")
             var stem: MLModel, head: MLModel, ping: (MLMultiArray, MLMultiArray)
             let tL0 = CFAbsoluteTimeGetCurrent()
             cacheLock.lock()
@@ -439,9 +445,9 @@ final class AnimaPipeline {
             else {
                 cacheLock.unlock(); clearCache("switch")
                 onStatus("Loading \(bucket) stem...")
-                stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
+                stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: desc.cacheBucket, functionName: mfFn, onStatus: onStatus)
                 onStatus("Loading \(bucket) head...")
-                head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: bucket, functionName: mfFn, onStatus: onStatus)
+                head = try loadModel(stem: "dit_head", assets: ditAssets, cacheBucket: desc.cacheBucket, functionName: mfFn, onStatus: onStatus)
                 let aPB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
                 let bPB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
                 ping = (MLMultiArray(pixelBuffer: aPB, shape: shapeNS([1, 2048, 1, seqLen])), MLMultiArray(pixelBuffer: bPB, shape: shapeNS([1, 2048, 1, seqLen])))
@@ -457,7 +463,7 @@ final class AnimaPipeline {
                 let uB = try makePixelBuffer(width: seqLen, height: 2048, format: kCVPixelFormatType_OneComponent16Half)
                 pingU = (MLMultiArray(pixelBuffer: uA, shape: shapeNS([1, 2048, 1, seqLen])), MLMultiArray(pixelBuffer: uB, shape: shapeNS([1, 2048, 1, seqLen])))
             }
-            let mMeta: (buckets: [Int], loraRank: Int, kRes: Float) = useMF ? AnimaAssets.mfMeta(in: mfAssets) : ([], 0, 16.0)
+            let mMeta: (buckets: [Int], loraRank: Int, kRes: Float) = useMF ? AnimaAssets.mfMeta(in: rawMF) : ([], 0, 16.0)
             var loraBuf: LoRABuffer? = nil
             if mMeta.loraRank > 0 {
                 let act = req.loras.filter { !$0.file.isEmpty && abs($0.strength) > 1e-4 }
@@ -479,7 +485,7 @@ final class AnimaPipeline {
                 let ts0 = CFAbsoluteTimeGetCurrent(); var sCPU = 0.0
                 try autoreleasepool {
                     let tc0 = CFAbsoluteTimeGetCurrent()
-                    let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
+                    let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw, padToSeq: seqLen) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
                     let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
                     pool.beginPass()
                     let (vFin, c1) = try runStep(xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, blockRanges: desc.blockRanges, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf, logTop5: i == 0); sCPU += c1

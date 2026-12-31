@@ -137,7 +137,7 @@ struct GenerateView: View {
                         Button { vm.checkAssets() } label: { Image(systemName: "arrow.clockwise").font(.caption) }.buttonStyle(.borderless)
                     }
                     if let sm = vm.statusMF, sm.ready {
-                        Text("AnimaMF: ready (\(sm.chunkCount) chunks · \(vm.mfBuckets.count) buckets\(vm.loraRank > 0 ? " · LoRA R\(vm.loraRank)" : ""))").font(.caption2).foregroundStyle(.green)
+                        Text("AnimaMF: ready (\(sm.chunkCount) chunks · \(vm.mfBuckets == [4096] ? "s4096" : "\(vm.mfBuckets.count) buckets")\(vm.loraRank > 0 ? " · LoRA R\(vm.loraRank)" : ""))").font(.caption2).foregroundStyle(.green)
                     } else {
                         HStack(spacing: 10) {
                             if let s5 = vm.status512 { Text(s5.summary).font(.caption2).foregroundStyle(s5.ready ? .green : .orange) }
