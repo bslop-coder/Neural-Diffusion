@@ -5,9 +5,15 @@ on:
       run_id:
         default: "52362548803"
 jobs:
-  probe:
+  pack:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { part: p1, arts: "animamf-tmp-meta animamf-tmp-c0 animamf-tmp-c2 animamf-tmp-c4 animamf-tmp-c6 animamf-tmp-c8 animamf-tmp-c10 animamf-tmp-c12" }
+          - { part: p2, arts: "animamf-tmp-c14 animamf-tmp-c16 animamf-tmp-c18 animamf-tmp-c20 animamf-tmp-c22 animamf-tmp-c24 animamf-tmp-c26" }
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -16,31 +22,25 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir -p dl src work
-          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n animamf-tmp-meta -D dl
-          gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n animamf-tmp-c0 -D dl
-          find dl -name "*.zip" -exec unzip -q {} -d src \;
-          rm -rf dl
-      - run: |
-          python3 - <<'PY'
-          import copy, glob, hashlib, json, os, shutil, coremltools as ct
-          def sha(p):
-              h = hashlib.sha256()
-              with open(p, "rb") as f:
-                  for b in iter(lambda: f.read(4194304), b""): h.update(b)
-              return h.hexdigest()
+          mkdir -p out/sf out/sf_weights
+          for a in ${{ matrix.arts }}; do
+            rm -rf dl src && mkdir -p dl src
+            gh run download "${{ inputs.run_id }}" -R "${{ github.repository }}" -n "$a" -D dl
+            find dl -name "*.zip" -exec unzip -q {} -d src \;
+            rm -rf dl
+            python3 - <<'PY'
+          import copy, glob, json, os, shutil, coremltools as ct
+          if os.path.exists("src/dit_meta.json"):
+              m = json.load(open("src/dit_meta.json"))
+              m["sf_layout"] = True
+              json.dump(m, open("out/dit_meta.json", "w"))
           for pkg in sorted(glob.glob("src/dit_*.mlpackage")):
               name = os.path.splitext(os.path.basename(pkg))[0]
-              wd = f"{pkg}/Data/com.apple.CoreML/weights"
-              wfiles = os.listdir(wd) if os.path.isdir(wd) else []
-              print("PKG", name, "wfiles=", [(f, round(os.path.getsize(f"{wd}/{f}")/1048576, 2)) for f in wfiles], flush=True)
-              print("  manifest_keys=", list(json.load(open(f"{pkg}/Manifest.json"))["itemInfoEntries"].keys()), flush=True)
-              m = ct.models.MLModel(pkg, skip_model_load=True)
-              sp = m.get_spec()
-              desc = sp.description
-              print("  desc_fields=", [f.name for f, _ in desc.ListFields()], "fns=", list(sp.mlProgram.functions.keys()), flush=True)
-              print("  defaultFn=", repr(getattr(desc, "defaultFunctionName", None)), "funcs=", [fd.name for fd in desc.functions], flush=True)
-              fds = {fd.name: fd for fd in desc.functions}
+              wb = f"{pkg}/Data/com.apple.CoreML/weights/weight.bin"
+              assert os.path.isfile(wb), wb
+              shutil.move(wb, f"out/sf_weights/{name}.bin")
+              sp = ct.models.MLModel(pkg, skip_model_load=True).get_spec()
+              fds = {fd.name: fd for fd in sp.description.functions}
               for fn in list(sp.mlProgram.functions.keys()):
                   s2 = copy.deepcopy(sp)
                   fp = copy.deepcopy(s2.mlProgram.functions[fn])
@@ -50,14 +50,21 @@ jobs:
                   del s2.description.input[:]; del s2.description.output[:]
                   s2.description.input.extend(fd.input); s2.description.output.extend(fd.output)
                   del s2.description.functions[:]; s2.description.defaultFunctionName = ""
-                  raw = s2.SerializeToString()
-                  tp = f"work/{name}_{fn}/{name}.mlpackage"
-                  shutil.copytree(pkg, tp)
-                  with open(f"{tp}/Data/com.apple.CoreML/model.mlmodel", "wb") as f: f.write(raw)
-                  mv = ct.models.MLModel(tp, skip_model_load=True).get_spec()
-                  assert list(mv.mlProgram.functions.keys()) == ["main"] and len(mv.description.functions) == 0
-                  print(f"  OK {fn}: model.mlmodel={len(raw)/1024:.0f}KB ops={sum(len(b.operations) for b in mv.mlProgram.functions['main'].block_specializations.values())}", flush=True)
-                  shutil.rmtree(f"work/{name}_{fn}")
-              if wfiles:
-                  print("  wt_sha=", sha(f"{wd}/{wfiles[0]}")[:16], flush=True)
+                  dst = f"out/sf/{fn}/{name}.mlpackage"
+                  os.makedirs(f"{dst}/Data/com.apple.CoreML", exist_ok=True)
+                  shutil.copy2(f"{pkg}/Manifest.json", f"{dst}/Manifest.json")
+                  with open(f"{dst}/Data/com.apple.CoreML/model.mlmodel", "wb") as f: f.write(s2.SerializeToString())
+              print("SPLIT", name, "fns=", sorted(fds.keys()), flush=True)
+              shutil.rmtree(pkg)
           PY
+            rm -rf src
+          done
+          du -sh out/sf out/sf_weights
+          cd out
+          zip -q1ry ../anima_sf_c_${{ matrix.part }}.zip .
+          ls -lh ../anima_sf_c_${{ matrix.part }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anima-sf-c-${{ matrix.part }}
+          path: anima_sf_c_${{ matrix.part }}.zip
+          retention-days: 30
