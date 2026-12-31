@@ -61,6 +61,15 @@ final class ANEResidencyPool {
 
     private func osFloorMB() -> Double { max(1200.0, physTotalMB * 0.16) }
 
+    private func maxPinnedCount(_ d: ModelDescriptor, execMB: Double, total: Int) -> Int {
+        guard !d.blockBytes.isEmpty else { return total }
+        let avgBMB = (Double(d.totalBytes) / Double(d.blockBytes.count)) / 1_048_576.0
+        let perChunk = execMB + avgBMB
+        if perChunk <= 0 { return total }
+        let safeTotal = Int((physTotalMB * 0.66 - 1050.0) / perChunk)
+        return safeTotal >= total ? total : max(1, safeTotal - 2)
+    }
+
     private func hasBudget(unwiredCount: Int, nextMB: Double, execMB: Double, isTail: Bool, isLast: Bool) -> Bool {
         if pressure.isElevated { return false }
         let m = sysMem()
@@ -154,7 +163,7 @@ final class ANEResidencyPool {
         lock.unlock()
         if !oldDrop.isEmpty { evictQ.sync { oldDrop.removeAll() } }
         try warmMissing(d, isCancelled: isCancelled, onStatus: onStatus)
-        let execMB = effectiveExecMB(d), t0 = CFAbsoluteTimeGetCurrent()
+        let execMB = effectiveExecMB(d), cap = maxPinnedCount(d, execMB: execMB, total: n), t0 = CFAbsoluteTimeGetCurrent()
         var wm = 0, loadedAny = false, stopped = false
         for bi in 0..<n {
             if isCancelled() { throw NSError(domain: "NaKli.Gen", code: -1, userInfo: [NSLocalizedDescriptionKey: "Cancelled"]) }
@@ -162,11 +171,11 @@ final class ANEResidencyPool {
             if exists && bi < startWm { wm = bi + 1; continue }
             let bMB = Double(d.blockBytes[bi]) / 1_048_576.0
             lock.lock(); let unw = (0..<wm).filter { unwiredSlots.contains($0) }.count; lock.unlock()
-            if !hasBudget(unwiredCount: unw, nextMB: bMB, execMB: execMB, isTail: bi >= n - 2, isLast: bi >= n - 1) {
+            if bi >= cap || !hasBudget(unwiredCount: unw, nextMB: bMB, execMB: execMB, isTail: bi >= n - 2, isLast: bi >= n - 1) {
                 let md: ANECacheMode = wm > 0 ? .partial : .onDemand
                 lock.lock(); mode = md; watermark = wm; lock.unlock()
                 if loadedAny || startWm == 0 || !same || missingPinned > 0 {
-                    NaKliLog.write(String(format: "BUDGET mode=%@ wm=%d/%d exec=%.0f unw=%d %@ p=%@", md.rawValue, wm, n, execMB, unw, sysMem().text, pressure.current))
+                    NaKliLog.write(String(format: "BUDGET mode=%@ wm=%d/%d cap=%d exec=%.0f unw=%d %@ p=%@", md.rawValue, wm, n, cap, execMB, unw, sysMem().text, pressure.current))
                 }
                 stopped = true; break
             }
