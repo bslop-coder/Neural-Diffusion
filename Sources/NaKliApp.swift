@@ -141,6 +141,31 @@ final class BenchVM: ObservableObject {
         return (dst, pMB, cMs)
     }
 
+    func startK2() {
+        guard !running else { return }
+        running = true; UIApplication.shared.isIdleTimerDisabled = true; log = ""
+        add("K2Bench | iOS \(ProcessInfo.processInfo.operatingSystemVersionString) | \(sysMem().text)")
+        Task.detached(priority: .userInitiated) {
+            defer { Task { @MainActor in self.running = false; UIApplication.shared.isIdleTimerDisabled = false } }
+            let specs: [(String, Int, Bool)] = [
+                ("k2_w8a8", 4352, false), ("k2_w4_lin_a16", 4352, false),
+                ("k2_w4_lin_a8", 4352, false), ("k2_w4_pal_a8", 4352, false), ("k2_dyn_w8", 4352, true),
+            ]
+            for (nm, sq, isDyn) in specs {
+                await MainActor.run { self.add("\n[\(nm)]") }
+                do {
+                    guard let (u, pMB, cMs) = try await self.diagURL(nm) else { await MainActor.run { self.add("SKIP (missing)") }; continue }
+                    let res = try autoreleasepool { try runK2Pkg(url: u, name: nm, s: sq, isDyn: isDyn) }
+                    let plan = (try? await auditComputePlan(url: u, computeUnits: .cpuAndNeuralEngine)) ?? "plan?"
+                    NaKliLog.write("K2 \(res)"); NaKliLog.write("K2 \(nm) \(plan)")
+                    await MainActor.run { self.add(String(format: "pkg=%.1fMB comp=%.0fms | %@", pMB, cMs, plan)); self.add(res) }
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                } catch { NaKliLog.write("K2 ERR \(nm): \(error.localizedDescription)"); await MainActor.run { self.add("ERR: \(error.localizedDescription)") } }
+            }
+            await MainActor.run { self.add("\nDONE") }
+        }
+    }
+
     func startDiag(_ memOnly: Bool) {
         guard !running else { return }
         running = true; UIApplication.shared.isIdleTimerDisabled = true; log = ""
@@ -215,6 +240,7 @@ struct ContentView: View {
                 Button("Diag") { vm.startDiag(false) }.buttonStyle(.borderedProminent).disabled(vm.running)
                 Button("MemProbe") { vm.startDiag(true) }.buttonStyle(.bordered).disabled(vm.running)
                 Button("ClrStream") { vm.clearStreamPrefs() }.buttonStyle(.bordered).disabled(vm.running)
+                Button("K2") { vm.startK2() }.buttonStyle(.borderedProminent).disabled(vm.running)
             }.controlSize(.small)
             ScrollView {
                 Text(vm.log.isEmpty ? "Tap Run Bench to test all 6 ANE fast paths." : vm.log)

@@ -645,3 +645,92 @@ func runMemProbe(url: URL, name: String, s: Int, chunk: Int, hasLoRA: Bool, maxM
     let avgLM = cnt > 0 ? loadMsSum / Double(cnt) : 0
     log(String(format: "DONE %@ loaded=%d(%db) avgLoad=%.0fms(%.0f/b) end %@", name, cnt, cnt * chunk, avgLM, avgLM / Double(chunk), end.text))
 }
+
+func fillArr(_ shape: [Int], _ v: Float16) throws -> MLMultiArray {
+    let a = try MLMultiArray(shape: shapeNS(shape), dataType: .float16)
+    let p = a.dataPointer.assumingMemoryBound(to: Float16.self)
+    for i in 0..<a.count { p[i] = v }
+    return a
+}
+
+func runK2Pkg(url: URL, name: String, s: Int, isDyn: Bool) throws -> String {
+    let D = 6144, HID = 16384
+    let cfg = MLModelConfiguration()
+    cfg.computeUnits = .cpuAndNeuralEngine
+    let m0 = sysMem()
+    let tl0 = CFAbsoluteTimeGetCurrent()
+    var model: MLModel? = try MLModel(contentsOf: url, configuration: cfg)
+    let loadMs = (CFAbsoluteTimeGetCurrent() - tl0) * 1000.0
+    let m1 = sysMem()
+    var firstMs = 0.0, avgMs = 0.0
+    var nanC = 0, infC = 0, meanAbs = 0.0
+    var m2 = m1
+    try autoreleasepool {
+        if isDyn {
+            let x = try fillArr([1, D, s], Float16(0.02))
+            let w1 = try fillArr([1, HID, D], Float16(0.005))
+            let w3 = try fillArr([1, HID, D], Float16(0.005))
+            let w2 = try fillArr([1, D, HID], Float16(0.005))
+            let inp = try MLDictionaryFeatureProvider(dictionary: ["x": x, "w1": w1, "w3": w3, "w2": w2])
+            let tf0 = CFAbsoluteTimeGetCurrent()
+            let o1 = try model!.prediction(from: inp)
+            firstMs = (CFAbsoluteTimeGetCurrent() - tf0) * 1000.0
+            m2 = sysMem()
+            _ = try model!.prediction(from: inp)
+            var ts: [Double] = []
+            for _ in 0..<3 {
+                let t = CFAbsoluteTimeGetCurrent()
+                _ = try model!.prediction(from: inp)
+                ts.append(CFAbsoluteTimeGetCurrent() - t)
+            }
+            avgMs = (ts.reduce(0, +) / Double(ts.count)) * 1000.0
+            if let y = o1.featureValue(for: "y")?.multiArrayValue {
+                let p = y.dataPointer.assumingMemoryBound(to: Float16.self)
+                let cnt = y.count; var sum = 0.0
+                for i in 0..<cnt {
+                    let f = Double(p[i])
+                    if f.isNaN { nanC += 1 } else if f.isInfinite { infC += 1 } else { sum += abs(f) }
+                }
+                meanAbs = sum / Double(max(1, cnt - nanC - infC))
+            }
+        } else {
+            let xPB = try makePixelBuffer(width: s, height: D, format: kCVPixelFormatType_OneComponent16Half)
+            let yPB = try makePixelBuffer(width: s, height: D, format: kCVPixelFormatType_OneComponent16Half)
+            fillHalf(xPB) { Float16(Double(($0 & 15) - 7) * 0.03) }
+            let dict: [String: Any] = [
+                "x": MLMultiArray(pixelBuffer: xPB, shape: shapeNS([1, D, 1, s])),
+                "ps": try fillArr([1, D, 1, 1], 1.0), "sh": try fillArr([1, D, 1, 1], 0.0),
+                "pg": try fillArr([1, D, 1, 1], 1.0), "qs": try fillArr([1, D, 1, 1], 1.0),
+                "qsh": try fillArr([1, D, 1, 1], 0.0), "qg": try fillArr([1, D, 1, 1], 1.0),
+                "cos": try fillArr([1, 64, 1, s], 1.0), "sin": try fillArr([1, 64, 1, s], 0.0),
+            ]
+            let inp = try MLDictionaryFeatureProvider(dictionary: dict)
+            let opts = MLPredictionOptions()
+            opts.outputBackings = ["y": MLMultiArray(pixelBuffer: yPB, shape: shapeNS([1, D, 1, s]))]
+            let tf0 = CFAbsoluteTimeGetCurrent()
+            _ = try model!.prediction(from: inp, options: opts)
+            firstMs = (CFAbsoluteTimeGetCurrent() - tf0) * 1000.0
+            m2 = sysMem()
+            _ = try model!.prediction(from: inp, options: opts)
+            var ts: [Double] = []
+            for _ in 0..<5 {
+                let t = CFAbsoluteTimeGetCurrent()
+                _ = try model!.prediction(from: inp, options: opts)
+                ts.append(CFAbsoluteTimeGetCurrent() - t)
+            }
+            avgMs = (ts.reduce(0, +) / Double(ts.count)) * 1000.0
+            let st = inspectHalf(yPB)
+            nanC = st.nan; infC = st.inf; meanAbs = st.meanAbs
+        }
+    }
+    model = nil
+    usleep(200_000)
+    let tw0 = CFAbsoluteTimeGetCurrent()
+    let mW = try MLModel(contentsOf: url, configuration: cfg)
+    let wLoadMs = (CFAbsoluteTimeGetCurrent() - tw0) * 1000.0
+    _ = mW
+    return String(format: "%@ l=%.0fms wl=%.0fms p1=%.0fms blk=%.1fms 8st=%.1fs | dL=%.0f(w%.0f) dE=%.0f(w%.0f) | nan=%d inf=%d mean=%.4f",
+                  name, loadMs, wLoadMs, firstMs, avgMs, avgMs * 28.0 * 8.0 / 1000.0,
+                  m1.usedMB - m0.usedMB, m1.wireMB - m0.wireMB, m2.usedMB - m1.usedMB, m2.wireMB - m1.wireMB,
+                  nanC, infC, meanAbs)
+}
