@@ -1,0 +1,26 @@
+name: Krea2 Opt Bisect
+on:
+  workflow_dispatch:
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [mlp_only, w8_t8, w8_all_a8_t8, w8_s2560, w4_pal_g16_t8, w4_pal_g128_t8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt
+          mkdir -p out
+          python3 Scripts/export_krea2_opt.py --variant ${{ matrix.variant }} --out-dir out
+          cd out && zip -q1ry ../k2o_${{ matrix.variant }}.zip k2o_${{ matrix.variant }}.mlpackage && ls -lh ../k2o_${{ matrix.variant }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k2o-${{ matrix.variant }}
+          path: k2o_${{ matrix.variant }}.zip
+          retention-days: 7
