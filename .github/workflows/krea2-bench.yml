@@ -1,0 +1,29 @@
+name: Krea2 W4/W8 ANE Bench
+on:
+  workflow_dispatch:
+    inputs:
+      s:
+        default: "4352"
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [w8a8, w4_lin_a16, w4_lin_a8, w4_pal_a8, dyn_w8]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt
+          mkdir -p out
+          python3 Scripts/export_krea2_bench.py --variant ${{ matrix.variant }} --s "${{ inputs.s || '4352' }}" --out-dir out
+          cd out && zip -q1ry ../k2_${{ matrix.variant }}.zip k2_${{ matrix.variant }}.mlpackage && ls -lh ../k2_${{ matrix.variant }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k2-${{ matrix.variant }}
+          path: k2_${{ matrix.variant }}.zip
+          retention-days: 7
