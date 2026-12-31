@@ -16,6 +16,7 @@ final class GenVM: ObservableObject {
     @Published var steps: Double = 8
     @Published var cfg: Double = 1.0
     @Published var shift: Double = 3.0
+    @Published var sampler: FlowSampler = .euler
     @Published var seedText = "42"
     @Published var status = "Ready"
     @Published var report = ""
@@ -32,7 +33,7 @@ final class GenVM: ObservableObject {
     @Published var loraFiles: [String] = []
     @Published var loraSlots: [LoRASlotConfig] = (0..<4).map { _ in LoRASlotConfig() }
 
-    private let pipeline = AnimaPipeline()
+    private let engine = GenerationEngine(backend: AnimaPipeline())
     private let cancelBox = CancelBox()
 
     var compatibleRes: [ResSpec] {
@@ -101,10 +102,10 @@ final class GenVM: ObservableObject {
         running = true; cancelBox.set(false); report = ""; status = "Starting..."
         UIApplication.shared.isIdleTimerDisabled = true
         let seed = UInt64(seedText.trimmingCharacters(in: .whitespaces)) ?? 42
-        let req = GenRequest(prompt: prompt, negative: negative, width: res.w, height: res.h, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed, loras: loraSlots)
+        let req = GenRequest(prompt: prompt, negative: negative, width: res.w, height: res.h, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed, sampler: sampler, loras: loraSlots)
         Task.detached(priority: .userInitiated) {
             do {
-                let r = try self.pipeline.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
+                let r = try self.engine.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
                     Task { @MainActor in self.status = msg; self.ramMB = availMB(); self.fpMB = footprintMB() }
                 }
                 await MainActor.run {
@@ -196,6 +197,7 @@ struct GenerateView: View {
                     if vm.compatibleRes.isEmpty {
                         Text("Unzip anima-mf p1 & p2 into Files → On My iPhone → NaKli → AnimaMF/ (shared text/VAE auto-linked from Anima512).").font(.caption2).foregroundStyle(.orange)
                     }
+                    Picker("Sampler", selection: $vm.sampler) { ForEach(FlowSampler.allCases) { s in Text(s.rawValue).tag(s) } }
                     HStack { Text("Steps: \(Int(vm.steps))"); Slider(value: $vm.steps, in: 1...20, step: 1) }
                     HStack { Text(String(format: "CFG: %.1f", vm.cfg)); Slider(value: $vm.cfg, in: 1.0...8.0, step: 0.5) }
                     HStack { Text(String(format: "Shift: %.1f", vm.shift)); Slider(value: $vm.shift, in: 1.0...6.0, step: 0.5) }

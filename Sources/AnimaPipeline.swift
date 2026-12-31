@@ -2,25 +2,8 @@ import CoreML
 import Foundation
 import UIKit
 
-struct GenRequest {
-    var prompt: String
-    var negative: String = ""
-    var width: Int = 512
-    var height: Int = 512
-    var steps: Int = 8
-    var cfg: Float = 1.0
-    var shift: Float = 3.0
-    var seed: UInt64 = 42
-    var loras: [LoRASlotConfig] = []
-}
-
-struct GenResult {
-    var image: UIImage
-    var pngURL: URL
-    var report: String
-}
-
-final class AnimaPipeline {
+final class AnimaPipeline: DiffusionBackend {
+    var backendID: String { "anima" }
     private var ctxCache: [String: MLMultiArray] = [:]
     private var tokCache: [String: (q: Int, t: Int)] = [:]
     private var lastTextSeqLen = 0
@@ -28,27 +11,15 @@ final class AnimaPipeline {
     private let cacheLock = NSLock()
     private var cachedKey = ""
     private var cachedStem: MLModel?
-    private let pool = ANEResidencyPool()
     private var cachedHead: MLModel?
     private var cachedPing: (MLMultiArray, MLMultiArray)?
     private var cachedLoRA: LoRABuffer?
-    private var memObs: NSObjectProtocol?
-
-    init() {
-        memObs = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.pool.handleMemoryWarning()
-        }
-    }
-
-    deinit { if let o = memObs { NotificationCenter.default.removeObserver(o) } }
-
     func clearCache(_ reason: String = "manual") {
         cacheLock.lock()
         let had = !cachedKey.isEmpty
         cachedKey = ""; cachedStem = nil; cachedHead = nil; cachedPing = nil
         if reason != "switch" { cachedLoRA = nil }
         cacheLock.unlock()
-        pool.clear(reason)
     }
 
     private func thermStr() -> String {
@@ -241,7 +212,7 @@ final class AnimaPipeline {
         return out
     }
 
-    private func runStep(xLat: MLMultiArray, tSin: MLMultiArray, ctxC: MLMultiArray, ctxU: MLMultiArray?, cfg: Float, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, head: MLModel, pingC: (MLMultiArray, MLMultiArray), pingU: (MLMultiArray, MLMultiArray)?, blockRanges: [ClosedRange<Int>], lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer?, logTop5: Bool = false) throws -> ([Float], Double) {
+    private func runStep(pool: ANEResidencyPool, xLat: MLMultiArray, tSin: MLMultiArray, ctxC: MLMultiArray, ctxU: MLMultiArray?, cfg: Float, cos3: MLMultiArray, sin3: MLMultiArray, stem: MLModel, head: MLModel, pingC: (MLMultiArray, MLMultiArray), pingU: (MLMultiArray, MLMultiArray)?, blockRanges: [ClosedRange<Int>], lh: Int, lw: Int, isMF: Bool, loraBuf: LoRABuffer?, logTop5: Bool = false) throws -> ([Float], Double) {
         let sKey = isMF ? "patches" : "x_lat"
         let sOut = try stem.prediction(from: MLDictionaryFeatureProvider(dictionary: [sKey: xLat, "t_sin": tSin]))
         guard var hC = sOut.featureValue(for: "x")?.multiArrayValue,
@@ -400,7 +371,7 @@ final class AnimaPipeline {
         return (AnimaMath.rgbPlanesToImage(acc, w: outW, h: outH), totalTiles)
     }
 
-    func generate(_ req: GenRequest, isCancelled: () -> Bool, onStatus: (String) -> Void) throws -> GenResult {
+    func generate(_ req: GenRequest, pool: ANEResidencyPool, isCancelled: () -> Bool, onStatus: (String) -> Void) throws -> GenResult {
         let realSeq = (req.width / 16) * (req.height / 16)
         let rawMF = AnimaAssets.scan(bucket: "AnimaMF")
         let isSF = AnimaAssets.isSF(in: rawMF)
@@ -421,7 +392,7 @@ final class AnimaPipeline {
         let useCFG = req.cfg > 1.001
         var minFree = availMB(), peakFP = footprintMB()
         let rTag = useMF ? (sfOK ? (realSeq == 4096 ? "(s4096)" : "(s4096p\(4096 - realSeq))") : "(\(mfFn!))") : ""
-        NaKliLog.write("START \(req.width)x\(req.height)\(rTag) b=\(bucket) steps=\(req.steps) cfg=\(req.cfg) plen=\(req.prompt.count) free=\(Int(minFree)) fp=\(Int(peakFP)) \(thermStr())")
+        NaKliLog.write("START \(req.width)x\(req.height)\(rTag) b=\(bucket) steps=\(req.steps) cfg=\(req.cfg) smp=\(req.sampler.shortName) plen=\(req.prompt.count) free=\(Int(minFree)) fp=\(Int(peakFP)) \(thermStr())")
         do {
             let plist = useCFG ? [req.prompt, req.negative] : [req.prompt]
             if !plist.allSatisfy({ ctxCache[$0] != nil }) { pool.acquireStage(.textEncoder, reserveMB: 550) }
@@ -443,7 +414,7 @@ final class AnimaPipeline {
             let shHit = cachedKey == cacheKey && cachedStem != nil && cachedHead != nil && cachedPing != nil
             if shHit { stem = cachedStem!; head = cachedHead!; ping = cachedPing!; cacheLock.unlock() }
             else {
-                cacheLock.unlock(); clearCache("switch")
+                cacheLock.unlock(); clearCache("switch"); pool.clear("switch")
                 onStatus("Loading \(bucket) stem...")
                 stem = try loadModel(stem: "dit_stem", assets: ditAssets, cacheBucket: desc.cacheBucket, functionName: mfFn, onStatus: onStatus)
                 onStatus("Loading \(bucket) head...")
@@ -478,24 +449,28 @@ final class AnimaPipeline {
                 }
             }
             let tR0 = CFAbsoluteTimeGetCurrent()
-            var tCPU = 0.0
-            for i in 0..<req.steps {
-                if isCancelled() { throw err("Cancelled") }
-                onStatus("Step \(i + 1)/\(req.steps)...")
-                let ts0 = CFAbsoluteTimeGetCurrent(); var sCPU = 0.0
-                try autoreleasepool {
-                    let tc0 = CFAbsoluteTimeGetCurrent()
-                    let xLat = useMF ? try patchifyToFP16(lat, lh: lh, lw: lw, padToSeq: seqLen) : try copyLatentTileToFP16(lat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
-                    let tSin = try AnimaMath.tSinVec(sigmas[i]); sCPU += CFAbsoluteTimeGetCurrent() - tc0
-                    pool.beginPass()
-                    let (vFin, c1) = try runStep(xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, blockRanges: desc.blockRanges, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf, logTop5: i == 0); sCPU += c1
-                    let tc2 = CFAbsoluteTimeGetCurrent(); let dt = sigmas[i + 1] - sigmas[i]
-                    for j in 0..<lat.count { lat[j] += dt * vFin[j] }; sCPU += CFAbsoluteTimeGetCurrent() - tc2
+            let tCPU = try FlowSampler.run(
+                sampler: req.sampler, lat: &lat, sigmas: sigmas, seed: req.seed, isCancelled: isCancelled,
+                onStepStart: { idx, tot in onStatus("Step \(idx + 1)/\(tot)...") },
+                eval: { _, sigma, curLat, isFirst in
+                    var vOut: [Float] = [], sCPU = 0.0
+                    try autoreleasepool {
+                        let tc0 = CFAbsoluteTimeGetCurrent()
+                        let xLat = useMF ? try self.patchifyToFP16(curLat, lh: lh, lw: lw, padToSeq: seqLen) : try self.copyLatentTileToFP16(curLat, fullH: lh, fullW: lw, y0: 0, x0: 0, tileH: lh, tileW: lw)
+                        let tSin = try AnimaMath.tSinVec(sigma); sCPU += CFAbsoluteTimeGetCurrent() - tc0
+                        pool.beginPass()
+                        let (vFin, c1) = try self.runStep(pool: pool, xLat: xLat, tSin: tSin, ctxC: ctxMap[req.prompt]!, ctxU: useCFG ? ctxMap[req.negative]! : nil, cfg: req.cfg, cos3: cos3, sin3: sin3, stem: stem, head: head, pingC: ping, pingU: pingU, blockRanges: desc.blockRanges, lh: lh, lw: lw, isMF: useMF, loraBuf: loraBuf, logTop5: isFirst)
+                        vOut = vFin; sCPU += c1
+                    }
+                    return (vOut, sCPU)
+                },
+                onStepEnd: { idx, tot, stepSec, sCPU in
+                    let _ = self.sampleMem(&minFree, &peakFP)
+                    let ps = pool.passStats(); let ov = ps.loadSec > 0 ? Int(max(0, min(100, (1.0 - ps.waitSec / ps.loadSec) * 100.0))) : 0
+                    let sTag = ps.streamed > 0 ? String(format: " sl=%.2fs sw=%.2fs ov=%d%%", ps.loadSec, ps.waitSec, ov) : ""
+                    NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms%@ %@ %@", idx + 1, tot, stepSec * 1000.0, sCPU * 1000.0, sTag, sysMem().text, self.thermStr()))
                 }
-                tCPU += sCPU
-                let (sf, sp) = sampleMem(&minFree, &peakFP)
-                let ps = pool.passStats(); let ov = ps.loadSec > 0 ? Int(max(0, min(100, (1.0 - ps.waitSec / ps.loadSec) * 100.0))) : 0; let sTag = ps.streamed > 0 ? String(format: " sl=%.2fs sw=%.2fs ov=%d%%", ps.loadSec, ps.waitSec, ov) : ""; NaKliLog.write(String(format: "S%d/%d %.0fms cpu=%.0fms%@ %@ %@", i + 1, req.steps, (CFAbsoluteTimeGetCurrent() - ts0) * 1000.0, sCPU * 1000.0, sTag, sysMem().text, thermStr()))
-            }
+            )
             let tRun = CFAbsoluteTimeGetCurrent() - tR0
             if isCancelled() { throw err("Cancelled") }
             pool.acquireStage(.vae, reserveMB: 350)
@@ -523,8 +498,8 @@ final class AnimaPipeline {
             let ctxTag = cBad ? "NaN!" : String(format: "%.1f", cMax), mTag = adapterMasked ? "m" : ""
             let avgS = tRun / Double(max(req.steps, 1))
             let lTag = (loraBuf != nil && loraBuf!.summary != "None") ? " | \(loraBuf!.summary)" : ""
-            let report = String(format: "TE %.2fs | Load %.2fs | Run %.2fs(%.2fs/st) | CPU %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | ctx=%@%@ | fp=%.0fMB free=%.0fMB | lat=%.2f/%.1f",
-                                tTE, tLoad, tRun, avgS, tCPU, vaeTag, tTE + tLoad + tRun + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, ctxTag, lTag, peakFP, minFree, sqrt(lVar), lMax)
+            let report = String(format: "TE %.2fs | Load %.2fs | Run %.2fs(%.2fs/st) | CPU %.2fs | %@ | %.2fs | %dx%d%@ | tok=%d%@/%d%@@%d%@ | %@ | ctx=%@%@ | fp=%.0fMB free=%.0fMB | lat=%.2f/%.1f",
+                                tTE, tLoad, tRun, avgS, tCPU, vaeTag, tTE + tLoad + tRun + tVAE, req.width, req.height, rTag, qTok, qFlag, tTok, tFlag, textSeqLen, mTag, req.sampler.shortName, ctxTag, lTag, peakFP, minFree, sqrt(lVar), lMax)
             NaKliLog.write("DONE \(report)")
             return GenResult(image: img, pngURL: pngURL, report: report)
         } catch {
