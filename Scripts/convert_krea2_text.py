@@ -5,7 +5,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from huggingface_hub import hf_hub_download
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hf_st import RemoteST, ShardedST
 
@@ -159,6 +158,7 @@ if args.mode == "aux":
     te = RemoteST(f"https://huggingface.co/{REPO}/resolve/main/text_encoder/model.safetensors")
     emb = te.get("language_model.embed_tokens.weight", torch.float16).contiguous(); assert emb.shape == (151936, 2560)
     emb.numpy().tofile(os.path.join(args.out_dir, "qwen3vl_embed_tokens.bin")); del emb; gc.collect()
+    from huggingface_hub import hf_hub_download
     open(os.path.join(args.out_dir, "qwen3vl_tokenizer.json"), "wb").write(open(hf_hub_download(REPO, "tokenizer/tokenizer.json"), "rb").read())
     st = ShardedST(REPO, "transformer")
     with torch.no_grad():
