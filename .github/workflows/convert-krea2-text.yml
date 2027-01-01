@@ -1,0 +1,44 @@
+name: Convert Krea2 Text & Aux
+on:
+  workflow_dispatch:
+jobs:
+  aux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt huggingface_hub
+          mkdir -p out
+          python3 Scripts/convert_krea2_text.py --mode aux --out-dir out
+          cd out && zip -q1ry ../krea2_aux.zip . && ls -lh ../krea2_aux.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krea2-aux
+          path: krea2_aux.zip
+          retention-days: 30
+  te:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt
+          mkdir -p out
+          python3 Scripts/convert_krea2_text.py --mode te --chunk ${{ matrix.chunk }} --out-dir out
+          cd out && zip -q1ry ../krea2_te_c${{ matrix.chunk }}.zip qwen3vl_c${{ matrix.chunk }}.mlpackage && ls -lh ../krea2_te_c${{ matrix.chunk }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krea2-te-c${{ matrix.chunk }}
+          path: krea2_te_c${{ matrix.chunk }}.zip
+          retention-days: 30
