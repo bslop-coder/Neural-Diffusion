@@ -1,0 +1,56 @@
+name: Diag Krea2 OOM
+
+on:
+  workflow_dispatch:
+    inputs:
+      calib_run_id:
+        required: true
+        default: "53145104323"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  var:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [noa8, mlpa8, nomask, s4352_mask]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          set -e
+          pip install --no-cache-dir -r Scripts/requirements.txt
+          mkdir -p cal out
+          gh run download "${{ inputs.calib_run_id }}" -R "${{ github.repository }}" -n krea2-calib -D cal
+          python3 - << 'PY'
+          from pathlib import Path
+          import os
+          m = "${{ matrix.mode }}"
+          s = Path("Scripts/convert_krea2_dit.py").read_text()
+          if m == "noa8":
+              s = s.replace("if bi in A16_FULL: return 0", "return 0")
+          elif m == "mlpa8":
+              s = s.replace("skip = set()", 'skip = {"q", "k", "v", "g", "o"}')
+          elif m == "nomask":
+              s = s.replace(" * self.sc + txt_mask, dim=1)", " * self.sc, dim=1)")
+          elif m == "s4352_mask":
+              s = s.replace("IMG_LEN, TXT_LEN, S_FULL = 4096, 640, 4736", "IMG_LEN, TXT_LEN, S_FULL = 4096, 256, 4352")
+          Path("/tmp/k2_diag.py").write_text(s)
+          PY
+          python3 /tmp/k2_diag.py --block 2 --calib cal/krea2_calib.json --out-dir out
+          mv out/krea2_b02.mlpackage "out/k2_b02_${{ matrix.mode }}.mlpackage"
+          cd out && zip -q1ry "../k2_b02_${{ matrix.mode }}.zip" "k2_b02_${{ matrix.mode }}.mlpackage" && ls -lh "../k2_b02_${{ matrix.mode }}.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k2-b02-${{ matrix.mode }}
+          path: k2_b02_${{ matrix.mode }}.zip
+          retention-days: 7
