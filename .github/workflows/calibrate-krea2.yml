@@ -1,0 +1,20 @@
+name: Calibrate Krea2-Turbo
+on:
+  workflow_dispatch:
+jobs:
+  calib:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt huggingface_hub "tokenizers<1.0"
+          python3 Scripts/calibrate_krea2.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krea2-calib
+          path: out/krea2_calib.json
+          retention-days: 30
