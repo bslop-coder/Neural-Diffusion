@@ -128,7 +128,11 @@ final class ANEResidencyPool {
         let ud = UserDefaults.standard
         let dir = d.assets["dit_stem"]?.deletingLastPathComponent().path ?? d.bucket
         NaKliLog.write("PATH \(d.id) os=\(Self.osTag) dir=\(dir)")
-        let missing = (0..<d.blockNames.count).filter { !ud.bool(forKey: warmKey(d, $0)) }
+        var missing = (0..<d.blockNames.count).filter { !ud.bool(forKey: warmKey(d, $0)) }
+        if d.family == "krea2" {
+            let prio = [2, 8, 6, 27, 1]
+            missing.sort { (prio.firstIndex(of: $0) ?? 999) * 100 + $0 < (prio.firstIndex(of: $1) ?? 999) * 100 + $1 }
+        }
         if missing.isEmpty { return }
         let t0 = CFAbsoluteTimeGetCurrent()
         for bi in missing {
