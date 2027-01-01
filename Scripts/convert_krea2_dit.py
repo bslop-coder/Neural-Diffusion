@@ -12,7 +12,7 @@ from hf_st import ShardedST
 
 REPO = "unsloth/Krea-2-Turbo"
 D, H, KV, DH, HID, KVD = 6144, 48, 12, 128, 16384, 1536
-IMG_LEN, TXT_LEN, S_FULL = 4096, 256, 4352
+IMG_LEN, TXT_LEN, S_FULL = 4096, 640, 4736
 W8_BLKS = {0, 1, 6, 9, 26, 27}
 A16_FULL = {0, 6, 9, 26}
 A16_W2 = {3, 4, 5, 7, 8, 10, 11, 12, 13}
@@ -55,7 +55,7 @@ class Krea2RealBlk(nn.Module):
         self.o = mk_c(st.get(f"{p}.attn.to_out.0.weight"), k_res)
         self.w1 = mk_c(st.get(f"{p}.ff.gate.weight")); self.w3 = mk_c(st.get(f"{p}.ff.up.weight"))
         self.w2 = mk_c(st.get(f"{p}.ff.down.weight"), k_res)
-    def forward(self, x, ps, sh, pg, qs, qsh, qg, cos, sin):
+    def forward(self, x, ps, sh, pg, qs, qsh, qg, cos, sin, txt_mask):
         ps, sh, pg = ps + self.t0, sh + self.t1, pg + self.t2
         qs, qsh, qg = qs + self.t3, qsh + self.t4, qg + self.t5
         qlen = IMG_LEN if self.img_only else S_FULL
@@ -76,7 +76,7 @@ class Krea2RealBlk(nn.Module):
             for r in range(4):
                 qs_ = []
                 for qt_ in torch.split(qc[:, :, ki:ki + self.kg, r, :], self.qt, dim=3):
-                    a = torch.softmax(torch.einsum("bchq,bchk->bkhq", qt_, ksub) * self.sc, dim=1)
+                    a = torch.softmax(torch.einsum("bchq,bchk->bkhq", qt_, ksub) * self.sc + txt_mask, dim=1)
                     qs_.append(torch.einsum("bkhq,bchk->bchq", a, vsub))
                 reps.append(torch.cat(qs_, dim=3))
             grps.append(torch.stack(reps, dim=3).reshape(1, DH, self.kg * 4, qlen))
@@ -125,9 +125,9 @@ st = ShardedST(REPO, "transformer")
 mod = Krea2RealBlk(st, bi, k_res).eval()
 xs = (torch.randn(1, D, 1, S_FULL), torch.ones(1, D, 1, 1), torch.zeros(1, D, 1, 1), torch.ones(1, D, 1, 1),
       torch.ones(1, D, 1, 1), torch.zeros(1, D, 1, 1), torch.ones(1, D, 1, 1),
-      torch.ones(1, 1, DH // 2, S_FULL), torch.zeros(1, 1, DH // 2, S_FULL))
+      torch.ones(1, 1, DH // 2, S_FULL), torch.zeros(1, 1, DH // 2, S_FULL), torch.zeros(1, S_FULL, 1, 1))
 ins = [ct.TensorType(name=nm, shape=((1, 1, DH // 2, S_FULL) if nm in ("cos", "sin") else (1, D, 1, S_FULL if nm == "x" else 1)), dtype=np.float16)
-       for nm in ("x", "ps", "sh", "pg", "qs", "qsh", "qg", "cos", "sin")]
+       for nm in ("x", "ps", "sh", "pg", "qs", "qsh", "qg", "cos", "sin")] + [ct.TensorType(name="txt_mask", shape=(1, S_FULL, 1, 1), dtype=np.float16)]
 with torch.no_grad(): tr = torch.jit.trace(mod, xs)
 prog = ct.convert(tr, inputs=ins, outputs=[ct.TensorType(name="y", dtype=np.float16)], convert_to="milinternal", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16)
 del mod, tr; gc.collect()

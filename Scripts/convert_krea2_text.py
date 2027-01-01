@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hf_st import RemoteST, ShardedST
 
 REPO = "unsloth/Krea-2-Turbo"
-TENC, TTXT, PREFIX = 290, 256, 34
+TENC, TTXT, PREFIX = 674, 640, 34
 QD, QH, QKV, QDH = 2560, 32, 8, 128
 TD, TH, TDH = 2560, 20, 128
 KD = 6144
@@ -153,9 +153,16 @@ def w8_lin(m): return cto.coreml.linear_quantize_weights(m, config=cto.coreml.Op
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("aux", "te"), required=True); ap.add_argument("--chunk", type=int, default=0); ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--mode", choices=("aux", "te", "fusion"), required=True); ap.add_argument("--chunk", type=int, default=0); ap.add_argument("--out-dir", required=True)
     args = ap.parse_args(); os.makedirs(args.out_dir, exist_ok=True); t0 = time.time()
-    if args.mode == "aux":
+    if args.mode == "fusion":
+        st = ShardedST(REPO, "transformer")
+        with torch.no_grad():
+            fm = TextFusionAndProj(st).eval(); tr = torch.jit.trace(fm, (torch.randn(12, TD, 1, TTXT), torch.zeros(1, 1, 1, TTXT)))
+            w8_lin(ct.convert(tr, inputs=[ct.TensorType(name="h", shape=(12, TD, 1, TTXT), dtype=np.float16), ct.TensorType(name="mask", shape=(1, 1, 1, TTXT), dtype=np.float16)], outputs=[ct.TensorType(name="txt_ctx", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)).save(os.path.join(args.out_dir, "krea2_text_fusion.mlpackage"))
+        json.dump({"family": "krea2", "t_enc": TENC, "t_txt": TTXT, "prefix_len": PREFIX, "taps": TAPS, "rope_theta": 5000000.0, "te_chunks": 6, "base_shift": 0.5, "max_shift": 1.15, "base_seq": 256, "max_seq": 6400}, open(os.path.join(args.out_dir, "krea2_text_meta.json"), "w"))
+        print(f"FUSION DONE T={TTXT} in {time.time()-t0:.1f}s", flush=True)
+    elif args.mode == "aux":
         te = RemoteST(f"https://huggingface.co/{REPO}/resolve/main/text_encoder/model.safetensors")
         emb = te.get("language_model.embed_tokens.weight", torch.float16).contiguous(); assert emb.shape == (151936, 2560)
         emb.numpy().tofile(os.path.join(args.out_dir, "qwen3vl_embed_tokens.bin")); del emb; gc.collect()
