@@ -226,13 +226,21 @@ final class Krea2Pipeline: DiffusionBackend {
                 onStatus("Encoding text \(ci + 1)/6...")
                 let m = try loadModel(stem: "qwen3vl_c\(ci)", assets: assets, onStatus: onStatus)
                 let out = try m.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": xCur, "cos": cos1, "sin": sin1, "mask": cMask]))
+                if ci == 0 { NaKliLog.write("K2 TE c0 outs=\(out.featureNames.sorted().joined(separator: ","))") }
                 for s in 0..<2 {
                     let ti = teTaps[ci * 2 + s]
-                    guard let tap = out.featureValue(for: String(format: "t%02d", ti))?.multiArrayValue else { throw err("Missing t\(ti)") }
+                    let tn = String(format: "t%02d", ti)
+                    let fb = (s == 1 && ci < 5) ? "x_out" : tn
+                    guard let tap = (out.featureValue(for: tn) ?? out.featureValue(for: fb))?.multiArrayValue else {
+                        throw err("Missing \(tn) in [\(out.featureNames.sorted().joined(separator: ","))]")
+                    }
                     try copyTap(tap, into: h, slot: ci * 2 + s, start: meta.prefixLen, count: meta.tTxt)
                 }
                 if ci < 5 {
-                    guard let xo = out.featureValue(for: "x_out")?.multiArrayValue else { throw err("Missing x_out") }
+                    let tLast = String(format: "t%02d", teTaps[ci * 2 + 1])
+                    guard let xo = (out.featureValue(for: "x_out") ?? out.featureValue(for: tLast))?.multiArrayValue else {
+                        throw err("Missing x_out in [\(out.featureNames.sorted().joined(separator: ","))]")
+                    }
                     xCur = try cloneFP16(xo)
                 }
             }
