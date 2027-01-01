@@ -1,0 +1,34 @@
+name: Convert Krea2-Turbo DiT
+on:
+  workflow_dispatch:
+    inputs:
+      blocks:
+        default: "[0,14,27]"
+      calib_run_id:
+        default: "53145104323"
+jobs:
+  blk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        b: ${{ fromJson(inputs.blocks) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pip install --no-cache-dir -r Scripts/requirements.txt
+          mkdir -p cal out
+          gh run download "${{ inputs.calib_run_id }}" -R "${{ github.repository }}" -n krea2-calib -D cal
+          python3 Scripts/convert_krea2_dit.py --block ${{ matrix.b }} --calib cal/krea2_calib.json --out-dir out
+          cd out && zip -q1ry ../k2_b${{ matrix.b }}.zip krea2_b*.mlpackage && ls -lh ../k2_b${{ matrix.b }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krea2-b${{ matrix.b }}
+          path: k2_b${{ matrix.b }}.zip
+          retention-days: 30
