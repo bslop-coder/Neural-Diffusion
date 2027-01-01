@@ -255,10 +255,27 @@ enum AnimaAssets {
         let tmp = try MLModel.compileModel(at: compSrc)
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }
-        if let wBin = assets["sfw_\(stem)"] {
+        let isSFW = assets["sfw_\(stem)"] != nil
+        let rawW = src.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin")
+        let wOpt: URL? = assets["sfw_\(stem)"] ?? (fm.fileExists(atPath: rawW.path) ? rawW : nil)
+        if let wBin = wOpt {
             let cw = cached.appendingPathComponent("weights/weight.bin")
             let bak = cached.appendingPathComponent("weights/_wb.bak")
-            if fm.fileExists(atPath: cw.path) {
+            var canLink = isSFW
+            if !canLink && fm.fileExists(atPath: cw.path) {
+                let sz1 = (try? wBin.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                let sz2 = (try? cw.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if sz1 > 0 && sz1 == sz2, let a = try? FileHandle(forReadingFrom: wBin), let b = try? FileHandle(forReadingFrom: cw) {
+                    defer { try? a.close(); try? b.close() }
+                    let n = min(4096, sz1)
+                    if let ah = try? a.read(upToCount: n), let bh = try? b.read(upToCount: n), ah == bh {
+                        if sz1 <= n { canLink = true }
+                        else if (try? a.seek(toOffset: UInt64(sz1 - n))) != nil, (try? b.seek(toOffset: UInt64(sz1 - n))) != nil,
+                                let at = try? a.read(upToCount: n), let bt = try? b.read(upToCount: n), at == bt { canLink = true }
+                    }
+                }
+            }
+            if canLink && fm.fileExists(atPath: cw.path) {
                 try? fm.removeItem(at: bak)
                 if (try? fm.moveItem(at: cw, to: bak)) != nil {
                     if (try? fm.linkItem(at: wBin, to: cw)) != nil { try? fm.removeItem(at: bak) }

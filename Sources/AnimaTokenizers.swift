@@ -5,6 +5,7 @@ final class Qwen3BPE {
     private let ranks: [String: Int]
     private let byteMap: [Character]
     private let regex: NSRegularExpression
+    private let specials: [String: Int]
     let padID = 151643
 
     init(jsonURL: URL) throws {
@@ -29,6 +30,11 @@ final class Qwen3BPE {
             if direct { table[b] = Character(Unicode.Scalar(b)!) }
             else { table[b] = Character(Unicode.Scalar(256 + extra)!); extra += 1 }
         }
+        var sp: [String: Int] = [:]
+        if let adds = root["added_tokens"] as? [[String: Any]] {
+            for a in adds { if let c = a["content"] as? String, let i = (a["id"] as? NSNumber)?.intValue { sp[c] = i } }
+        }
+        self.specials = sp
         self.byteMap = table
         self.regex = try NSRegularExpression(pattern: #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#)
     }
@@ -48,6 +54,44 @@ final class Qwen3BPE {
             syms.remove(at: bestIdx + 1)
         }
         return syms
+    }
+
+    private func encodeSeg(_ text: String) -> [Int] {
+        var out: [Int] = []
+        let nsRange = NSRange(text.startIndex..., in: text)
+        for m in regex.matches(in: text, range: nsRange) {
+            guard let r = Range(m.range, in: text) else { continue }
+            var mapped = ""
+            for b in text[r].utf8 { mapped.append(byteMap[Int(b)]) }
+            for tok in bpe(mapped) { if let id = vocab[tok] { out.append(id) } }
+        }
+        return out
+    }
+
+    private func encodeWithSpecials(_ text: String) -> [Int] {
+        let keys = specials.keys.filter { $0.hasPrefix("<|") }.sorted { $0.count > $1.count }
+        guard !keys.isEmpty else { return encodeSeg(text) }
+        var out: [Int] = [], idx = text.startIndex, buf = ""
+        while idx < text.endIndex {
+            var matched: String? = nil
+            for k in keys where text[idx...].hasPrefix(k) { matched = k; break }
+            if let k = matched {
+                if !buf.isEmpty { out.append(contentsOf: encodeSeg(buf)); buf = "" }
+                out.append(specials[k]!); idx = text.index(idx, offsetBy: k.count)
+            } else { buf.append(text[idx]); idx = text.index(after: idx) }
+        }
+        if !buf.isEmpty { out.append(contentsOf: encodeSeg(buf)) }
+        return out
+    }
+
+    func encodeChat(prefix: String, user: String, suffix: String, maxLen: Int) -> (ids: [Int], validCount: Int, rawUserCount: Int) {
+        let p = encodeWithSpecials(prefix), s = encodeWithSpecials(suffix), u = encodeWithSpecials(user)
+        let budget = max(0, maxLen - p.count - s.count)
+        var ids = p + Array(u.prefix(budget)) + s
+        let valid = max(1, min(ids.count, maxLen))
+        if ids.count < maxLen { ids.append(contentsOf: repeatElement(padID, count: maxLen - ids.count)) }
+        else if ids.count > maxLen { ids = Array(ids.prefix(maxLen)) }
+        return (ids, valid, u.count)
     }
 
     func encode(_ text: String, maxLen: Int = 128) -> (ids: [Int], validCount: Int, rawCount: Int) {

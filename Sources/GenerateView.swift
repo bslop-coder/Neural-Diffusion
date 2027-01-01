@@ -8,8 +8,16 @@ final class CancelBox {
     func get() -> Bool { lock.lock(); defer { lock.unlock() }; return val }
 }
 
+enum ModelFamily: String, CaseIterable, Identifiable {
+    case anima = "Anima"
+    case krea2 = "Krea 2"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class GenVM: ObservableObject {
+    @Published var modelFamily: ModelFamily = .anima
+    @Published var statusKrea2: BucketStatus?
     @Published var prompt = "a cute anime girl with silver hair in a sunlit flower garden, masterpiece"
     @Published var negative = ""
     @Published var res = ResSpec(w: 512, h: 512)
@@ -33,15 +41,36 @@ final class GenVM: ObservableObject {
     @Published var loraFiles: [String] = []
     @Published var loraSlots: [LoRASlotConfig] = (0..<4).map { _ in LoRASlotConfig() }
 
-    private let engine = GenerationEngine(backend: AnimaPipeline())
+    private let animaBackend: AnimaPipeline
+    private let krea2Backend: Krea2Pipeline
+    private let engine: GenerationEngine
+
+    init() {
+        let a = AnimaPipeline()
+        self.animaBackend = a
+        self.krea2Backend = Krea2Pipeline()
+        self.engine = GenerationEngine(backend: a)
+    }
     private let cancelBox = CancelBox()
 
     var compatibleRes: [ResSpec] {
-        AnimaRes.compatible(
+        if modelFamily == .krea2 {
+            return statusKrea2?.ready == true ? AnimaRes.compatible(mfBuckets: [4096], has512: false, has1024: false) : []
+        }
+        return AnimaRes.compatible(
             mfBuckets: statusMF?.ready == true ? mfBuckets : [],
             has512: status512?.ready == true,
             has1024: status1024?.ready == true
         )
+    }
+
+    func selectModel(_ next: ModelFamily) {
+        guard next != modelFamily || engine.activeID != (next == .krea2 ? "krea2" : "anima") else { return }
+        modelFamily = next
+        if next == .krea2 { engine.switchBackend(krea2Backend); cfg = 1.0; shift = 2.5; steps = 8 }
+        else { engine.switchBackend(animaBackend); shift = 3.0 }
+        let comp = compatibleRes
+        if !comp.isEmpty && !comp.contains(res) { res = comp[0] }
     }
     var selectedReady: Bool { compatibleRes.contains(res) }
     var availWidths: [Int] { Array(Set(compatibleRes.map(\.w))).sorted() }
@@ -79,6 +108,8 @@ final class GenVM: ObservableObject {
         for i in 0..<loraSlots.count where !loraSlots[i].file.isEmpty && !loraFiles.contains(loraSlots[i].file) { loraSlots[i].file = "" }
         status512 = AnimaAssets.status(bucket: "Anima512")
         status1024 = AnimaAssets.status(bucket: "Anima1024")
+        Krea2Assets.ensureDir()
+        statusKrea2 = Krea2Assets.status()
         let comp = compatibleRes
         if !comp.isEmpty && !comp.contains(res) { res = comp[0] }
         ramMB = availMB()
@@ -102,7 +133,9 @@ final class GenVM: ObservableObject {
         running = true; cancelBox.set(false); report = ""; status = "Starting..."
         UIApplication.shared.isIdleTimerDisabled = true
         let seed = UInt64(seedText.trimmingCharacters(in: .whitespaces)) ?? 42
-        let req = GenRequest(prompt: prompt, negative: negative, width: res.w, height: res.h, steps: Int(steps), cfg: Float(cfg), shift: Float(shift), seed: seed, sampler: sampler, loras: loraSlots)
+        let isK2 = modelFamily == .krea2
+        if isK2 { engine.switchBackend(krea2Backend) } else { engine.switchBackend(animaBackend) }
+        let req = GenRequest(prompt: prompt, negative: isK2 ? "" : negative, width: res.w, height: res.h, steps: Int(steps), cfg: isK2 ? 1.0 : Float(cfg), shift: Float(shift), seed: seed, sampler: sampler, loras: isK2 ? [] : loraSlots)
         Task.detached(priority: .userInitiated) {
             do {
                 let r = try self.engine.generate(req, isCancelled: { self.cancelBox.get() }) { msg in
@@ -137,7 +170,12 @@ struct GenerateView: View {
                         Button("Log") { UIPasteboard.general.string = NaKliLog.tail(80); vm.status = "Log copied" }.font(.caption2).buttonStyle(.borderless)
                         Button { vm.checkAssets() } label: { Image(systemName: "arrow.clockwise").font(.caption) }.buttonStyle(.borderless)
                     }
-                    if let sm = vm.statusMF, sm.ready {
+                    Picker("Model", selection: Binding(get: { vm.modelFamily }, set: { vm.selectModel($0) })) {
+                        ForEach(ModelFamily.allCases) { m in Text(m.rawValue).tag(m) }
+                    }.pickerStyle(.segmented).disabled(vm.running)
+                    if vm.modelFamily == .krea2 {
+                        if let sk = vm.statusKrea2 { Text(sk.summary).font(.caption2).foregroundStyle(sk.ready ? .green : .orange) }
+                    } else if let sm = vm.statusMF, sm.ready {
                         Text("AnimaMF: ready (\(sm.chunkCount) chunks · \(vm.mfBuckets == [4096] ? "s4096" : "\(vm.mfBuckets.count) buckets")\(vm.loraRank > 0 ? " · LoRA R\(vm.loraRank)" : ""))").font(.caption2).foregroundStyle(.green)
                     } else {
                         HStack(spacing: 10) {
@@ -162,8 +200,8 @@ struct GenerateView: View {
                     }
                 }
                 Section("Prompt") {
-                    TextField("Prompt", text: $vm.prompt, axis: .vertical).lineLimit(2...5).focused($kbFocused)
-                    if vm.cfg > 1.001 { TextField("Negative prompt", text: $vm.negative, axis: .vertical).lineLimit(1...3).focused($kbFocused) }
+                    TextField("Prompt", text: $vm.prompt, axis: .vertical).lineLimit(2...8).focused($kbFocused)
+                    if vm.modelFamily == .anima && vm.cfg > 1.001 { TextField("Negative prompt", text: $vm.negative, axis: .vertical).lineLimit(1...3).focused($kbFocused) }
                 }
                 Section("Resolution & Sampler") {
                     HStack {
@@ -195,19 +233,20 @@ struct GenerateView: View {
                         HStack { Text("H: \(vm.res.h)").font(.caption.monospacedDigit()).frame(width: 58, alignment: .leading); Slider(value: hb, in: 0...Double(hs.count - 1), step: 1) }
                     }
                     if vm.compatibleRes.isEmpty {
-                        Text("Unzip anima-mf p1 & p2 into Files → On My iPhone → NaKli → AnimaMF/ (shared text/VAE auto-linked from Anima512).").font(.caption2).foregroundStyle(.orange)
+                        Text(vm.modelFamily == .krea2 ? "Unzip Krea2 aux, fusion-640, te-c0..5, b00..27 into Files → On My iPhone → NaKli → Krea2/ (shares vae_dec_512)." : "Unzip anima-mf p1 & p2 into Files → On My iPhone → NaKli → AnimaMF/ (shared text/VAE auto-linked from Anima512).").font(.caption2).foregroundStyle(.orange)
                     }
                     Picker("Sampler", selection: $vm.sampler) { ForEach(FlowSampler.allCases) { s in Text(s.rawValue).tag(s) } }
                     HStack { Text("Steps: \(Int(vm.steps))"); Slider(value: $vm.steps, in: 1...20, step: 1) }
-                    HStack { Text(String(format: "CFG: %.1f", vm.cfg)); Slider(value: $vm.cfg, in: 1.0...8.0, step: 0.5) }
-                    HStack { Text(String(format: "Shift: %.1f", vm.shift)); Slider(value: $vm.shift, in: 1.0...6.0, step: 0.5) }
+                    if vm.modelFamily == .krea2 { Text("CFG: 1.0 (distilled)").font(.caption).foregroundStyle(.secondary) }
+                    else { HStack { Text(String(format: "CFG: %.1f", vm.cfg)); Slider(value: $vm.cfg, in: 1.0...8.0, step: 0.5) } }
+                    HStack { Text(String(format: "Shift: %.1f", vm.shift)); Slider(value: $vm.shift, in: 1.0...6.0, step: 0.1) }
                     HStack {
                         Text("Seed")
                         TextField("Seed", text: $vm.seedText).keyboardType(.numberPad).multilineTextAlignment(.trailing).focused($kbFocused)
                         Button { vm.seedText = String(UInt32.random(in: 1...999_999)) } label: { Image(systemName: "dice") }
                     }
                 }
-                if vm.loraRank > 0 {
+                if vm.modelFamily == .anima && vm.loraRank > 0 {
                     Section("LoRAs (R\(vm.loraRank), up to 4)") {
                         if vm.loraFiles.isEmpty {
                             Text("Drop .safetensors LoRAs into Files → On My iPhone → NaKli → LoRAs/ then tap refresh.").font(.caption2).foregroundStyle(.secondary)

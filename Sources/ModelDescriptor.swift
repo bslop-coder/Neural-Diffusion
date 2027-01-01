@@ -92,4 +92,14 @@ struct ModelDescriptor {
             seqLen: seqLen, execReserveMB: execMB, loraRank: loraRank, kRes: kRes, isSF: isSF, cacheBucket: cb
         )
     }
+
+    static func fromKrea2(assets: [String: URL], blockNames: [String], seqLen: Int, kRes: Float) -> ModelDescriptor {
+        let sizes = blockNames.map { nm -> Int64 in if let u = assets[nm] { return dirBytes(u) }; return 220_000_000 }
+        let ranges = blockNames.indices.map { $0...$0 }
+        return ModelDescriptor(
+            id: "krea2:Krea2:s\(seqLen)", family: "krea2", quant: "w4_w8_mix", bucket: "Krea2", assets: assets,
+            blockNames: blockNames, chunkSize: 1, blockRanges: ranges, blockBytes: sizes, functionName: nil,
+            seqLen: seqLen, execReserveMB: 285.0, loraRank: 0, kRes: kRes, isSF: false, cacheBucket: "Krea2"
+        )
+    }
 }
