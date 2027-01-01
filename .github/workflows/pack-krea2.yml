@@ -1,0 +1,79 @@
+name: Pack Krea2 Bundles
+
+on:
+  workflow_dispatch:
+    inputs:
+      aux_run_id:
+        required: true
+        default: "53139355780"
+      text_run_id:
+        required: true
+        default: "53150002290"
+      dit_run_id:
+        required: true
+        default: "53150008290"
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  text:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -e
+          mkdir -p stage
+          grab() { rm -rf dl && mkdir -p dl && gh run download "$1" -R "${{ github.repository }}" -n "$2" -D dl && unzip -qo dl/*.zip -d stage && rm -rf dl; }
+          grab "${{ inputs.aux_run_id }}" krea2-aux
+          rm -rf stage/krea2_text_fusion.mlpackage stage/krea2_text_meta.json
+          grab "${{ inputs.text_run_id }}" krea2-fusion-640
+          for c in 0 1 2 3 4 5; do grab "${{ inputs.text_run_id }}" "krea2-te-c$c"; done
+          python3 -c 'import json; m=json.load(open("stage/krea2_text_meta.json")); assert m["t_txt"]==640 and m["t_enc"]==674, m; print("META OK", m)'
+          for f in qwen3vl_embed_tokens.bin qwen3vl_tokenizer.json krea2_stem.mlpackage krea2_head.mlpackage krea2_tmod.mlpackage krea2_text_fusion.mlpackage qwen3vl_c0.mlpackage qwen3vl_c5.mlpackage; do test -e "stage/$f"; done
+          ls -lh stage/ && du -sh stage/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krea2-text
+          path: stage/
+          compression-level: 0
+          retention-days: 30
+
+  dit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: p1
+            b0: 0
+            b1: 8
+          - part: p2
+            b0: 9
+            b1: 18
+          - part: p3
+            b0: 19
+            b1: 27
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          set -e
+          mkdir -p stage
+          for b in $(seq ${{ matrix.b0 }} ${{ matrix.b1 }}); do
+            rm -rf dl && mkdir -p dl
+            gh run download "${{ inputs.dit_run_id }}" -R "${{ github.repository }}" -n "krea2-b$b" -D dl
+            unzip -qo dl/*.zip -d stage
+            rm -rf dl
+          done
+          ls -1 stage/ | wc -l && du -sh stage/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krea2-dit-${{ matrix.part }}
+          path: stage/
+          compression-level: 0
+          retention-days: 30
