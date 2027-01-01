@@ -252,7 +252,10 @@ enum AnimaAssets {
             stage = st; compSrc = st
         }
         defer { if let st = stage { try? fm.removeItem(at: st) } }
+        let tc0 = CFAbsoluteTimeGetCurrent()
+        NaKliLog.write("COMP start \(cacheBucket)/\(stem) fp=\(Int(footprintMB())) \(sysMem().text)")
         let tmp = try MLModel.compileModel(at: compSrc)
+        NaKliLog.write(String(format: "COMP done %@/%@ %.0fms fp=%d %@", cacheBucket, stem, (CFAbsoluteTimeGetCurrent() - tc0) * 1000.0, Int(footprintMB()), sysMem().text))
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }
         let isSFW = assets["sfw_\(stem)"] != nil

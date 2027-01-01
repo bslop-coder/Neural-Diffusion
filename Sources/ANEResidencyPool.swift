@@ -114,6 +114,13 @@ final class ANEResidencyPool {
         let cfg = MLModelConfiguration()
         cfg.computeUnits = .cpuAndNeuralEngine
         if let fn = d.functionName { cfg.functionName = fn }
+        if d.family == "krea2" {
+            let tl0 = CFAbsoluteTimeGetCurrent()
+            NaKliLog.write("LOAD1 start \(d.blockNames[bi]) fp=\(Int(footprintMB())) \(sysMem().text)")
+            let lm = try MLModel(contentsOf: u, configuration: cfg)
+            NaKliLog.write(String(format: "LOAD1 done %@ %.0fms fp=%d %@", d.blockNames[bi], (CFAbsoluteTimeGetCurrent() - tl0) * 1000.0, Int(footprintMB()), sysMem().text))
+            return lm
+        }
         return try MLModel(contentsOf: u, configuration: cfg)
     }
 
