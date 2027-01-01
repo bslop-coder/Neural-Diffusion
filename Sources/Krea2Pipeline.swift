@@ -167,26 +167,49 @@ final class Krea2Pipeline: DiffusionBackend {
         return ((o["t_enc"] as? NSNumber)?.intValue ?? 674, (o["t_txt"] as? NSNumber)?.intValue ?? 640, (o["prefix_len"] as? NSNumber)?.intValue ?? 34, (o["rope_theta"] as? NSNumber)?.doubleValue ?? 5_000_000.0)
     }
 
+    private func feat(_ p: MLFeatureProvider, _ names: [String]) -> MLMultiArray? {
+        for n in names { if let a = p.featureValue(for: n)?.multiArrayValue { return a } }
+        let keys = p.featureNames.sorted()
+        for n in names {
+            if let k = keys.first(where: { $0.hasPrefix(n + "_") }), let a = p.featureValue(for: k)?.multiArrayValue { return a }
+        }
+        return nil
+    }
+
     private func cloneFP16(_ src: MLMultiArray) throws -> MLMultiArray {
+        let pb = src.pixelBuffer; if let b = pb { CVPixelBufferLockBaseAddress(b, .readOnly) }
+        defer { if let b = pb { CVPixelBufferUnlockBaseAddress(b, .readOnly) } }
         let dst = try MLMultiArray(shape: src.shape, dataType: .float16)
         let c = src.shape[1].intValue, s = src.shape[3].intValue
         let ssC = src.strides[1].intValue, ssT = src.strides[3].intValue
         let dsC = dst.strides[1].intValue, dsT = dst.strides[3].intValue
-        let sp = src.dataPointer.assumingMemoryBound(to: UInt16.self), dp = dst.dataPointer.assumingMemoryBound(to: UInt16.self)
-        if ssT == 1 && dsT == 1 { for i in 0..<c { memcpy(dp.advanced(by: i * dsC), sp.advanced(by: i * ssC), s * 2) } }
-        else { for i in 0..<c { for t in 0..<s { dp[i * dsC + t * dsT] = sp[i * ssC + t * ssT] } } }
+        if src.dataType == .float32 {
+            let sp = src.dataPointer.assumingMemoryBound(to: Float.self), dp = dst.dataPointer.assumingMemoryBound(to: Float16.self)
+            for i in 0..<c { for t in 0..<s { dp[i * dsC + t * dsT] = Float16(sp[i * ssC + t * ssT]) } }
+        } else {
+            let sp = src.dataPointer.assumingMemoryBound(to: UInt16.self), dp = dst.dataPointer.assumingMemoryBound(to: UInt16.self)
+            if ssT == 1 && dsT == 1 { for i in 0..<c { memcpy(dp.advanced(by: i * dsC), sp.advanced(by: i * ssC), s * 2) } }
+            else { for i in 0..<c { for t in 0..<s { dp[i * dsC + t * dsT] = sp[i * ssC + t * ssT] } } }
+        }
         return dst
     }
 
     private func copyTap(_ tap: MLMultiArray, into h: MLMultiArray, slot: Int, start: Int, count: Int) throws {
+        let pb = tap.pixelBuffer; if let b = pb { CVPixelBufferLockBaseAddress(b, .readOnly) }
+        defer { if let b = pb { CVPixelBufferUnlockBaseAddress(b, .readOnly) } }
         let dim = h.shape[1].intValue
         guard start + count <= tap.shape[3].intValue else { throw err("Tap slice out of bounds") }
         let tsC = tap.strides[1].intValue, tsT = tap.strides[3].intValue
         let hsN = h.strides[0].intValue, hsC = h.strides[1].intValue, hsT = h.strides[3].intValue
-        let sp = tap.dataPointer.assumingMemoryBound(to: UInt16.self), dp = h.dataPointer.assumingMemoryBound(to: UInt16.self)
         let base = slot * hsN
-        if tsT == 1 && hsT == 1 { for c in 0..<dim { memcpy(dp.advanced(by: base + c * hsC), sp.advanced(by: c * tsC + start), count * 2) } }
-        else { for c in 0..<dim { let sb = c * tsC + start * tsT, db = base + c * hsC; for t in 0..<count { dp[db + t * hsT] = sp[sb + t * tsT] } } }
+        if tap.dataType == .float32 {
+            let sp = tap.dataPointer.assumingMemoryBound(to: Float.self), dp = h.dataPointer.assumingMemoryBound(to: Float16.self)
+            for c in 0..<dim { let sb = c * tsC + start * tsT, db = base + c * hsC; for t in 0..<count { dp[db + t * hsT] = Float16(sp[sb + t * tsT]) } }
+        } else {
+            let sp = tap.dataPointer.assumingMemoryBound(to: UInt16.self), dp = h.dataPointer.assumingMemoryBound(to: UInt16.self)
+            if tsT == 1 && hsT == 1 { for c in 0..<dim { memcpy(dp.advanced(by: base + c * hsC), sp.advanced(by: c * tsC + start), count * 2) } }
+            else { for c in 0..<dim { let sb = c * tsC + start * tsT, db = base + c * hsC; for t in 0..<count { dp[db + t * hsT] = sp[sb + t * tsT] } } }
+        }
     }
 
     private func makeFusionMask(tTxt: Int, validTxt: Int) throws -> MLMultiArray {
@@ -226,19 +249,18 @@ final class Krea2Pipeline: DiffusionBackend {
                 onStatus("Encoding text \(ci + 1)/6...")
                 let m = try loadModel(stem: "qwen3vl_c\(ci)", assets: assets, onStatus: onStatus)
                 let out = try m.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": xCur, "cos": cos1, "sin": sin1, "mask": cMask]))
-                if ci == 0 { NaKliLog.write("K2 TE c0 outs=\(out.featureNames.sorted().joined(separator: ","))") }
+                if ci == 0 { NaKliLog.write("K2 TE c0 outs=\(out.featureNames.sorted().map { "\($0):\(out.featureValue(for: $0)?.multiArrayValue?.dataType.rawValue ?? -1)" }.joined(separator: ","))") }
                 for s in 0..<2 {
                     let ti = teTaps[ci * 2 + s]
                     let tn = String(format: "t%02d", ti)
-                    let fb = (s == 1 && ci < 5) ? "x_out" : tn
-                    guard let tap = (out.featureValue(for: tn) ?? out.featureValue(for: fb))?.multiArrayValue else {
+                    guard let tap = feat(out, (s == 1 && ci < 5) ? [tn, "x_out"] : [tn]) else {
                         throw err("Missing \(tn) in [\(out.featureNames.sorted().joined(separator: ","))]")
                     }
                     try copyTap(tap, into: h, slot: ci * 2 + s, start: meta.prefixLen, count: meta.tTxt)
                 }
                 if ci < 5 {
                     let tLast = String(format: "t%02d", teTaps[ci * 2 + 1])
-                    guard let xo = (out.featureValue(for: "x_out") ?? out.featureValue(for: tLast))?.multiArrayValue else {
+                    guard let xo = feat(out, ["x_out", tLast]) else {
                         throw err("Missing x_out in [\(out.featureNames.sorted().joined(separator: ","))]")
                     }
                     xCur = try cloneFP16(xo)
@@ -250,13 +272,16 @@ final class Krea2Pipeline: DiffusionBackend {
             onStatus("Fusing text...")
             let fm = try loadModel(stem: "krea2_text_fusion", assets: assets, onStatus: onStatus)
             let fo = try fm.prediction(from: MLDictionaryFeatureProvider(dictionary: ["h": h, "mask": fMask]))
-            guard let raw = fo.featureValue(for: "txt_ctx")?.multiArrayValue else { throw err("Bad txt_ctx") }
+            guard let raw = feat(fo, ["txt_ctx"]) else { throw err("Bad txt_ctx in [\(fo.featureNames.sorted().joined(separator: ","))]") }
             let dst = try MLMultiArray(shape: [1, NSNumber(value: kDim), 1, NSNumber(value: meta.tTxt)], dataType: .float16)
             let ssC = raw.strides[1].intValue, ssT = raw.strides[3].intValue, dsC = dst.strides[1].intValue, dsT = dst.strides[3].intValue
-            let sp = raw.dataPointer.assumingMemoryBound(to: Float16.self), dp = dst.dataPointer.assumingMemoryBound(to: Float16.self), inv = 1.0 / kRes
-            for c in 0..<kDim {
-                let sb = c * ssC, db = c * dsC
-                for t in 0..<meta.tTxt { dp[db + t * dsT] = t < validTxt ? Float16(Float(sp[sb + t * ssT]) * inv) : 0 }
+            let dp = dst.dataPointer.assumingMemoryBound(to: Float16.self), inv = 1.0 / kRes
+            if raw.dataType == .float32 {
+                let sp = raw.dataPointer.assumingMemoryBound(to: Float.self)
+                for c in 0..<kDim { let sb = c * ssC, db = c * dsC; for t in 0..<meta.tTxt { dp[db + t * dsT] = t < validTxt ? Float16(sp[sb + t * ssT] * inv) : 0 } }
+            } else {
+                let sp = raw.dataPointer.assumingMemoryBound(to: Float16.self)
+                for c in 0..<kDim { let sb = c * ssC, db = c * dsC; for t in 0..<meta.tTxt { dp[db + t * dsT] = t < validTxt ? Float16(Float(sp[sb + t * ssT]) * inv) : 0 } }
             }
             return dst
         }
