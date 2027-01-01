@@ -151,42 +151,43 @@ class Krea2Head(nn.Module):
 def w4_pal(m): return cto.coreml.palettize_weights(m, config=cto.coreml.OptimizationConfig(global_config=None, op_type_configs={"conv": cto.coreml.OpPalettizerConfig(mode="kmeans", nbits=4, granularity="per_grouped_channel", group_size=16, weight_threshold=2097152)}))
 def w8_lin(m): return cto.coreml.linear_quantize_weights(m, config=cto.coreml.OptimizationConfig(global_config=None, op_type_configs={"conv": cto.coreml.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", granularity="per_channel", weight_threshold=2097152)}))
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--mode", choices=("aux", "te"), required=True); ap.add_argument("--chunk", type=int, default=0); ap.add_argument("--out-dir", required=True)
-args = ap.parse_args(); os.makedirs(args.out_dir, exist_ok=True); t0 = time.time()
-if args.mode == "aux":
-    te = RemoteST(f"https://huggingface.co/{REPO}/resolve/main/text_encoder/model.safetensors")
-    emb = te.get("language_model.embed_tokens.weight", torch.float16).contiguous(); assert emb.shape == (151936, 2560)
-    emb.numpy().tofile(os.path.join(args.out_dir, "qwen3vl_embed_tokens.bin")); del emb; gc.collect()
-    from huggingface_hub import hf_hub_download
-    open(os.path.join(args.out_dir, "qwen3vl_tokenizer.json"), "wb").write(open(hf_hub_download(REPO, "tokenizer/tokenizer.json"), "rb").read())
-    st = ShardedST(REPO, "transformer")
-    with torch.no_grad():
-        sm = Krea2Stem(st).eval(); tr = torch.jit.trace(sm, (torch.randn(1, 64, 1, 4096),))
-        ct.convert(tr, inputs=[ct.TensorType(name="patches", shape=(1, 64, 1, 4096), dtype=np.float16)], outputs=[ct.TensorType(name="x", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "krea2_stem.mlpackage"))
-        del sm, tr; gc.collect()
-        hm = Krea2Head(st).eval(); tr = torch.jit.trace(hm, (torch.randn(1, KD, 1, 4096), torch.randn(1, KD, 1, 1)))
-        ct.convert(tr, inputs=[ct.TensorType(name="x", shape=(1, KD, 1, 4096), dtype=np.float16), ct.TensorType(name="temb", shape=(1, KD, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="patches", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "krea2_head.mlpackage"))
-        del hm, tr; gc.collect()
-        tm = Krea2TMod(st).eval(); tr = torch.jit.trace(tm, (torch.randn(1, 256, 1, 1),))
-        w8_lin(ct.convert(tr, inputs=[ct.TensorType(name="t_emb", shape=(1, 256, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name=n, dtype=np.float16) for n in ("ps", "sh", "pg", "qs", "qsh", "qg", "temb")], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)).save(os.path.join(args.out_dir, "krea2_tmod.mlpackage"))
-        del tm, tr; gc.collect()
-        fm = TextFusionAndProj(st).eval(); tr = torch.jit.trace(fm, (torch.randn(12, TD, 1, TTXT), torch.zeros(1, 1, 1, TTXT)))
-        w8_lin(ct.convert(tr, inputs=[ct.TensorType(name="h", shape=(12, TD, 1, TTXT), dtype=np.float16), ct.TensorType(name="mask", shape=(1, 1, 1, TTXT), dtype=np.float16)], outputs=[ct.TensorType(name="txt_ctx", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)).save(os.path.join(args.out_dir, "krea2_text_fusion.mlpackage"))
-        del fm, tr; gc.collect()
-    json.dump({"family": "krea2", "t_enc": TENC, "t_txt": TTXT, "prefix_len": PREFIX, "taps": TAPS, "rope_theta": 5000000.0, "te_chunks": 6, "base_shift": 0.5, "max_shift": 1.15, "base_seq": 256, "max_seq": 6400}, open(os.path.join(args.out_dir, "krea2_text_meta.json"), "w"))
-    print(f"AUX DONE in {time.time()-t0:.1f}s", flush=True)
-else:
-    s0 = args.chunk * 6; s1 = s0 + 6
-    te = RemoteST(f"https://huggingface.co/{REPO}/resolve/main/text_encoder/model.safetensors")
-    mod = Qwen3Chunk(te, s0, s1).eval()
-    xs = (torch.randn(1, QD, 1, TENC), torch.ones(1, 1, QDH // 2, TENC), torch.zeros(1, 1, QDH // 2, TENC), torch.zeros(1, TENC, 1, TENC))
-    with torch.no_grad(): tr = torch.jit.trace(mod, xs)
-    ins = [ct.TensorType(name="x", shape=(1, QD, 1, TENC), dtype=np.float16), ct.TensorType(name="cos", shape=(1, 1, QDH // 2, TENC), dtype=np.float16), ct.TensorType(name="sin", shape=(1, 1, QDH // 2, TENC), dtype=np.float16), ct.TensorType(name="mask", shape=(1, TENC, 1, TENC), dtype=np.float16)]
-    out_names = [f"t{i:02d}" for i in range(s0, s1) if i in TAPS] + (["x_out"] if s1 < 36 else [])
-    m = ct.convert(tr, inputs=ins, outputs=[ct.TensorType(name=n, dtype=np.float16) for n in out_names], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)
-    del mod, tr; gc.collect()
-    out_p = os.path.join(args.out_dir, f"qwen3vl_c{args.chunk}.mlpackage")
-    w4_pal(m).save(out_p)
-    sz = sum(os.path.getsize(os.path.join(r, fn)) for r, _, fs in os.walk(out_p) for fn in fs) / 1048576.0
-    print(f"SAVED qwen3vl_c{args.chunk} ({s0}..{s1-1}) outs={out_names} sz={sz:.1f}MB ({time.time()-t0:.1f}s)", flush=True)
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("aux", "te"), required=True); ap.add_argument("--chunk", type=int, default=0); ap.add_argument("--out-dir", required=True)
+    args = ap.parse_args(); os.makedirs(args.out_dir, exist_ok=True); t0 = time.time()
+    if args.mode == "aux":
+        te = RemoteST(f"https://huggingface.co/{REPO}/resolve/main/text_encoder/model.safetensors")
+        emb = te.get("language_model.embed_tokens.weight", torch.float16).contiguous(); assert emb.shape == (151936, 2560)
+        emb.numpy().tofile(os.path.join(args.out_dir, "qwen3vl_embed_tokens.bin")); del emb; gc.collect()
+        from huggingface_hub import hf_hub_download
+        open(os.path.join(args.out_dir, "qwen3vl_tokenizer.json"), "wb").write(open(hf_hub_download(REPO, "tokenizer/tokenizer.json"), "rb").read())
+        st = ShardedST(REPO, "transformer")
+        with torch.no_grad():
+            sm = Krea2Stem(st).eval(); tr = torch.jit.trace(sm, (torch.randn(1, 64, 1, 4096),))
+            ct.convert(tr, inputs=[ct.TensorType(name="patches", shape=(1, 64, 1, 4096), dtype=np.float16)], outputs=[ct.TensorType(name="x", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "krea2_stem.mlpackage"))
+            del sm, tr; gc.collect()
+            hm = Krea2Head(st).eval(); tr = torch.jit.trace(hm, (torch.randn(1, KD, 1, 4096), torch.randn(1, KD, 1, 1)))
+            ct.convert(tr, inputs=[ct.TensorType(name="x", shape=(1, KD, 1, 4096), dtype=np.float16), ct.TensorType(name="temb", shape=(1, KD, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name="patches", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True).save(os.path.join(args.out_dir, "krea2_head.mlpackage"))
+            del hm, tr; gc.collect()
+            tm = Krea2TMod(st).eval(); tr = torch.jit.trace(tm, (torch.randn(1, 256, 1, 1),))
+            w8_lin(ct.convert(tr, inputs=[ct.TensorType(name="t_emb", shape=(1, 256, 1, 1), dtype=np.float16)], outputs=[ct.TensorType(name=n, dtype=np.float16) for n in ("ps", "sh", "pg", "qs", "qsh", "qg", "temb")], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)).save(os.path.join(args.out_dir, "krea2_tmod.mlpackage"))
+            del tm, tr; gc.collect()
+            fm = TextFusionAndProj(st).eval(); tr = torch.jit.trace(fm, (torch.randn(12, TD, 1, TTXT), torch.zeros(1, 1, 1, TTXT)))
+            w8_lin(ct.convert(tr, inputs=[ct.TensorType(name="h", shape=(12, TD, 1, TTXT), dtype=np.float16), ct.TensorType(name="mask", shape=(1, 1, 1, TTXT), dtype=np.float16)], outputs=[ct.TensorType(name="txt_ctx", dtype=np.float16)], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)).save(os.path.join(args.out_dir, "krea2_text_fusion.mlpackage"))
+            del fm, tr; gc.collect()
+        json.dump({"family": "krea2", "t_enc": TENC, "t_txt": TTXT, "prefix_len": PREFIX, "taps": TAPS, "rope_theta": 5000000.0, "te_chunks": 6, "base_shift": 0.5, "max_shift": 1.15, "base_seq": 256, "max_seq": 6400}, open(os.path.join(args.out_dir, "krea2_text_meta.json"), "w"))
+        print(f"AUX DONE in {time.time()-t0:.1f}s", flush=True)
+    else:
+        s0 = args.chunk * 6; s1 = s0 + 6
+        te = RemoteST(f"https://huggingface.co/{REPO}/resolve/main/text_encoder/model.safetensors")
+        mod = Qwen3Chunk(te, s0, s1).eval()
+        xs = (torch.randn(1, QD, 1, TENC), torch.ones(1, 1, QDH // 2, TENC), torch.zeros(1, 1, QDH // 2, TENC), torch.zeros(1, TENC, 1, TENC))
+        with torch.no_grad(): tr = torch.jit.trace(mod, xs)
+        ins = [ct.TensorType(name="x", shape=(1, QD, 1, TENC), dtype=np.float16), ct.TensorType(name="cos", shape=(1, 1, QDH // 2, TENC), dtype=np.float16), ct.TensorType(name="sin", shape=(1, 1, QDH // 2, TENC), dtype=np.float16), ct.TensorType(name="mask", shape=(1, TENC, 1, TENC), dtype=np.float16)]
+        out_names = [f"t{i:02d}" for i in range(s0, s1) if i in TAPS] + (["x_out"] if s1 < 36 else [])
+        m = ct.convert(tr, inputs=ins, outputs=[ct.TensorType(name=n, dtype=np.float16) for n in out_names], convert_to="mlprogram", minimum_deployment_target=ct.target.iOS26, compute_precision=ct.precision.FLOAT16, skip_model_load=True)
+        del mod, tr; gc.collect()
+        out_p = os.path.join(args.out_dir, f"qwen3vl_c{args.chunk}.mlpackage")
+        w4_pal(m).save(out_p)
+        sz = sum(os.path.getsize(os.path.join(r, fn)) for r, _, fs in os.walk(out_p) for fn in fs) / 1048576.0
+        print(f"SAVED qwen3vl_c{args.chunk} ({s0}..{s1-1}) outs={out_names} sz={sz:.1f}MB ({time.time()-t0:.1f}s)", flush=True)
