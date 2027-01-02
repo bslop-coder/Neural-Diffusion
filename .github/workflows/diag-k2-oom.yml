@@ -18,7 +18,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [noa8, mlpa8, nomask, s4352_mask]
+        include:
+          - mode: b02_mt16
+            blk: 2
+            mt: 16
+            sfull: 4736
+            tlen: 640
+          - mode: b01_mt16
+            blk: 1
+            mt: 16
+            sfull: 4736
+            tlen: 640
+          - mode: b02_mt32
+            blk: 2
+            mt: 32
+            sfull: 4736
+            tlen: 640
+          - mode: b02_s4608
+            blk: 2
+            mt: 8
+            sfull: 4608
+            tlen: 512
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -33,24 +53,26 @@ jobs:
           gh run download "${{ inputs.calib_run_id }}" -R "${{ github.repository }}" -n krea2-calib -D cal
           python3 - << 'PY'
           from pathlib import Path
-          import os
-          m = "${{ matrix.mode }}"
+          mt = ${{ matrix.mt }}
+          sfull = ${{ matrix.sfull }}
+          tlen = ${{ matrix.tlen }}
           s = Path("Scripts/convert_krea2_dit.py").read_text()
-          if m == "noa8":
-              s = s.replace("if bi in A16_FULL: return 0", "return 0")
-          elif m == "mlpa8":
-              s = s.replace("skip = set()", 'skip = {"q", "k", "v", "g", "o"}')
-          elif m == "nomask":
-              s = s.replace(" * self.sc + txt_mask, dim=1)", " * self.sc, dim=1)")
-          elif m == "s4352_mask":
-              s = s.replace("IMG_LEN, TXT_LEN, S_FULL = 4096, 640, 4736", "IMG_LEN, TXT_LEN, S_FULL = 4096, 256, 4352")
+          def rep(a, b):
+              global s
+              assert s.count(a) == 1, f"bad: {a}"
+              s = s.replace(a, b, 1)
+          rep("IMG_LEN, TXT_LEN, S_FULL = 4096, 640, 4736", f"IMG_LEN, TXT_LEN, S_FULL = 4096, {tlen}, {sfull}")
+          rep("def __init__(self, st, bi, k_res, qt=128, kg=6, mt=8):", f"def __init__(self, st, bi, k_res, qt=128, kg=6, mt={mt}):")
+          rep("assert len(cops) == 29, (bi, len(cops))", f"assert len(cops) == {5 + 3 * mt}, (bi, len(cops))")
+          rep('["w1", "w3", "w2"] * 8', f'["w1", "w3", "w2"] * {mt}')
+          rep("a8={na8}/29", f"a8={{na8}}/{5 + 3 * mt}")
           Path("Scripts/k2_diag.py").write_text(s)
           PY
-          python3 Scripts/k2_diag.py --block 2 --calib cal/krea2_calib.json --out-dir out
-          mv out/krea2_b02.mlpackage "out/k2_b02_${{ matrix.mode }}.mlpackage"
-          cd out && zip -q1ry "../k2_b02_${{ matrix.mode }}.zip" "k2_b02_${{ matrix.mode }}.mlpackage" && ls -lh "../k2_b02_${{ matrix.mode }}.zip"
+          python3 Scripts/k2_diag.py --block ${{ matrix.blk }} --calib cal/krea2_calib.json --out-dir out
+          mv out/krea2_b*.mlpackage "out/k2_${{ matrix.mode }}.mlpackage"
+          cd out && zip -q1ry "../k2_${{ matrix.mode }}.zip" "k2_${{ matrix.mode }}.mlpackage" && ls -lh "../k2_${{ matrix.mode }}.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: k2-b02-${{ matrix.mode }}
-          path: k2_b02_${{ matrix.mode }}.zip
+          name: k2-${{ matrix.mode }}
+          path: k2_${{ matrix.mode }}.zip
           retention-days: 7
