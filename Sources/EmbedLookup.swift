@@ -232,11 +232,19 @@ enum AnimaAssets {
         if src.pathExtension == "mlmodelc" { return src }
         let cached = compiledDir(bucket: cacheBucket).appendingPathComponent("\(stem).mlmodelc", isDirectory: true)
         let fm = FileManager.default
+        let mmURL = src.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel")
+        let sVals = try? mmURL.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let sDate = sVals?.contentModificationDate ?? (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let sSz = sVals?.fileSize ?? 0
+        let stampURL = cached.appendingPathComponent(".stamp")
+        let stamp = "\(sSz)|\(Int(sDate?.timeIntervalSince1970 ?? 0))"
         if fm.fileExists(atPath: cached.appendingPathComponent("model.mil").path) {
-            let sDate = (try? src.appendingPathComponent("Data/com.apple.CoreML/model.mlmodel").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-                ?? (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            let cDate = (try? cached.appendingPathComponent("model.mil").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            if let sDate, let cDate, cDate >= sDate { return cached }
+            if let oldSt = try? String(contentsOf: stampURL, encoding: .utf8) {
+                if oldSt == stamp { return cached }
+            } else if stem != "krea2_b02" {
+                let cDate = (try? cached.appendingPathComponent("model.mil").resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let sDate, let cDate, cDate >= sDate { return cached }
+            }
         }
         onStatus("Compiling \(cacheBucket)/\(stem)...")
         var stage: URL? = nil
@@ -253,11 +261,12 @@ enum AnimaAssets {
         }
         defer { if let st = stage { try? fm.removeItem(at: st) } }
         let tc0 = CFAbsoluteTimeGetCurrent()
-        NaKliLog.write("COMP start \(cacheBucket)/\(stem) fp=\(Int(footprintMB())) \(sysMem().text)")
+        NaKliLog.write("COMP start \(cacheBucket)/\(stem) sz=\(sSz) fp=\(Int(footprintMB())) \(sysMem().text)")
         let tmp = try MLModel.compileModel(at: compSrc)
         NaKliLog.write(String(format: "COMP done %@/%@ %.0fms fp=%d %@", cacheBucket, stem, (CFAbsoluteTimeGetCurrent() - tc0) * 1000.0, Int(footprintMB()), sysMem().text))
         if fm.fileExists(atPath: cached.path) { _ = try fm.replaceItemAt(cached, withItemAt: tmp) }
         else { try fm.moveItem(at: tmp, to: cached) }
+        try? stamp.write(to: stampURL, atomically: true, encoding: .utf8)
         let isSFW = assets["sfw_\(stem)"] != nil
         let rawW = src.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin")
         let wOpt: URL? = assets["sfw_\(stem)"] ?? (fm.fileExists(atPath: rawW.path) ? rawW : nil)
